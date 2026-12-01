@@ -25,6 +25,7 @@ z3_add_component(core_tactics
     tseitin_cnf_tactic.cpp
     collect_occs.cpp
   REGISTRATION_HEADERS
+    alpha_canon_tactic.h
     blast_term_ite_tactic.h
     cofactor_term_ite_tactic.h
     collect_statistics_tactic.h
