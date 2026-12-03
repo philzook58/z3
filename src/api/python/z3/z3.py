@@ -1462,6 +1462,24 @@ def is_var(a):
     return is_expr(a) and _ast_kind(a.ctx, a) == Z3_VAR_AST
 
 
+def is_ground(a):
+    """Return `True` if `a` contains no variables and no quantifiers or lambdas.
+
+    Z3 records this when the term is built, so the check takes constant time.
+
+    >>> x = Int('x')
+    >>> is_ground(x + 1)
+    True
+    >>> q = ForAll(x, x > 0)
+    >>> is_ground(q)
+    False
+    >>> is_ground(q.body())
+    False
+    >>> is_ground(Lambda(x, x + 1)[2])
+    False
+    """
+    return is_expr(a) and Z3_is_ground(a.ctx_ref(), a.as_ast())
+
 def get_var_index(a):
     """Return the de-Bruijn index of the Z3 bounded variable `a`.
 
