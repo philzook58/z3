@@ -53,6 +53,8 @@ struct theory_seq_params {
     // feasibility check (view_witness/vw().check() in mem_propagation),
     // mirroring c3's smt.nseq.regex_precheck.
     bool m_seq_regex_precheck = true;
+    // Node budget for a word search in theory_nseq::propagate (0 = off).
+    unsigned m_seq_eager_word_search = 0;
     // Opt-in gate for using seq::monadic as the end-game witness solver in
     // mem_propagation::propagate(), with ambient length bounds asserted as
     // hypotheses. Falls back to view_witness when unsupported or out of
