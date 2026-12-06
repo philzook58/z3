@@ -879,8 +879,17 @@ namespace smt {
         return true;
     }
 
+    bool theory_nseq::eager_word_search() {
+        // Off in proof mode (eager conflicts carry no seq proof), and while a
+        // final check's sat snapshot waits on pending assumptions: a new search
+        // would replace the snapshot that model construction uses.
+        return m_ambient->fparams().m_seq_eager_word_search > 0 && get_num_vars() > 0 &&
+               !m.proofs_enabled() && m_pending_assumptions.empty();
+    }
+
     bool theory_nseq::can_propagate() {
-        return m_axioms_head < m_axioms.size();
+        return m_axioms_head < m_axioms.size() ||
+               (eager_word_search() && m_lits_qhead < ctx.assigned_literals().size());
     }
 
     void theory_nseq::propagate() {
@@ -889,6 +898,24 @@ namespace smt {
             dequeue_axiom(e);
             ctx.push_trail(value_trail<unsigned>(m_axioms_head));
             ++m_axioms_head;
+        }
+        // Optional budgeted word search during propagation (smt.seq.eager_word_search),
+        // so easy conflicts are found before E-matching instantiates up to its eager
+        // threshold; theory_seq found such conflicts while propagating.
+        if (eager_word_search() && !ctx.inconsistent() && m_lits_qhead < ctx.assigned_literals().size()) {
+            flush_assigned_literals();
+            m_tree.set_min_search_depth(m_lits_qhead);
+            m_tree.set_max_nodes(m_tree.get_stats().m_num_dfs_nodes + m_ambient->fparams().m_seq_eager_word_search);
+            stx::search_result res = m_tree.solve();
+            m_tree.set_max_nodes(0);
+            ++m_num_eager_solves;
+            if (res == stx::search_result::unsat) {
+                seq::eq_tree::dep_tracker dep = m_root->conflict_dep();
+                if (dep) {
+                    ++m_num_eager_conflicts;
+                    report_conflict(dep);
+                }
+            }
         }
     }
 
@@ -1533,6 +1560,8 @@ namespace smt {
         st.update("nseq stoi digit axioms", m_num_stoi_digit_axioms);
         st.update("nseq stoi digit guesses", m_num_stoi_digit_guesses);
         st.update("nseq conflicts", m_num_conflicts);
+        st.update("nseq eager solves", m_num_eager_solves);
+        st.update("nseq eager conflicts", m_num_eager_conflicts);
         st.update("nseq root letter-count refutations", m_num_letter_refuted);
         seq::ho_facet const& hf = m_ambient->ho_facet(*m_root);
         st.update("nseq length axioms", hf.num_length_axioms());
