@@ -503,7 +503,9 @@ unsigned get_node_hash(ast const * n) {
 
     switch (n->get_kind()) {
     case AST_SORT:
-        if (to_sort(n)->get_info() == nullptr)
+        // The kind of an uninterpreted sort is the order its name was registered in,
+        // which would make hashes depend on declaration history. The name identifies it.
+        if (to_sort(n)->get_info() == nullptr || to_sort(n)->get_family_id() == user_sort_family_id)
             return to_sort(n)->get_name().hash();
         else
             return combine_hash(to_sort(n)->get_name().hash(), to_sort(n)->get_info()->hash());
