@@ -7303,9 +7303,9 @@ class ModelRef(Z3PPObject):
         >>> m.num_sorts()
         2
         >>> m.get_sort(0)
-        A
-        >>> m.get_sort(1)
         B
+        >>> m.get_sort(1)
+        A
         """
         if idx >= self.num_sorts():
             raise IndexError
@@ -7324,7 +7324,7 @@ class ModelRef(Z3PPObject):
         sat
         >>> m = s.model()
         >>> m.sorts()
-        [A, B]
+        [B, A]
         """
         return [self.get_sort(i) for i in range(self.num_sorts())]
 

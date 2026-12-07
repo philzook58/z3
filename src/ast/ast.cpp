@@ -181,7 +181,10 @@ struct decl_info_child_hash_proc {
 
 unsigned decl_info::hash() const {
     unsigned a = m_family_id;
-    unsigned b = m_kind;
+    // The kind of an uninterpreted sort is the order user_sort_plugin registered its name in.
+    // It is determined by the name, which is hashed separately, and would make hashes depend
+    // on declaration history.
+    unsigned b = m_family_id == user_sort_family_id ? 0 : m_kind;
     unsigned c = get_num_parameters() == 0 ? 0 : get_composite_hash<decl_info const *, default_kind_hash_proc<decl_info const *>, decl_info_child_hash_proc>(this, get_num_parameters());
     mix(a, b, c);
     return c;
@@ -503,9 +506,7 @@ unsigned get_node_hash(ast const * n) {
 
     switch (n->get_kind()) {
     case AST_SORT:
-        // The kind of an uninterpreted sort is the order its name was registered in,
-        // which would make hashes depend on declaration history. The name identifies it.
-        if (to_sort(n)->get_info() == nullptr || to_sort(n)->get_family_id() == user_sort_family_id)
+        if (to_sort(n)->get_info() == nullptr)
             return to_sort(n)->get_name().hash();
         else
             return combine_hash(to_sort(n)->get_name().hash(), to_sort(n)->get_info()->hash());
