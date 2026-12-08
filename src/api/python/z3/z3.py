@@ -1184,6 +1184,8 @@ class ExprRef(AstRef):
         
         Return a new expression with the same function declaration and updated arguments.
         The number of new arguments must match the current number of arguments.
+        For a quantifier or lambda, pass a single new body; it may refer to the
+        bound variables by their de Bruijn indices, and the binders are kept.
         
         >>> f = Function('f', IntSort(), IntSort(), IntSort())
         >>> a = Int('a')
@@ -1192,10 +1194,17 @@ class ExprRef(AstRef):
         >>> t = f(a, b)
         >>> t.update(c, c)
         f(c, c)
+        >>> x = Int('x')
+        >>> q = ForAll(x, x > 0)
+        >>> q.update(Not(q.body()))
+        ForAll(x, Not(x > 0))
         """
         if z3_debug():
-            _z3_assert(is_app(self), "Z3 application expected")
-            _z3_assert(len(args) == self.num_args(), "Number of arguments does not match")
+            if is_quantifier(self):
+                _z3_assert(len(args) == 1, "A quantifier takes exactly one new body")
+            else:
+                _z3_assert(is_app(self), "Z3 application or quantifier expected")
+                _z3_assert(len(args) == self.num_args(), "Number of arguments does not match")
             _z3_assert(all([is_expr(arg) for arg in args]), "Z3 expressions expected")
         num = len(args)
         _args = (Ast * num)()
