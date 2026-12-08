@@ -264,6 +264,67 @@ void test_symbol_escape() {
     std::cout << "done evaluating\n";
 }
 
+static Z3_lbool check_ast(Z3_context ctx, Z3_ast a) {
+    Z3_solver s = Z3_mk_solver(ctx);
+    Z3_solver_inc_ref(ctx, s);
+    Z3_solver_assert(ctx, s, a);
+    Z3_lbool r = Z3_solver_check(ctx, s);
+    Z3_solver_dec_ref(ctx, s);
+    return r;
+}
+
+// Print a with Z3_benchmark_to_smtlib_string, parse the text in a fresh context, and
+// check that both formulas give the expected result. A printer that names two
+// declarations alike makes the text fail to parse or denote a different formula.
+static void test_benchmark_roundtrip(Z3_context ctx, Z3_ast a, Z3_lbool expected) {
+    ENSURE(check_ast(ctx, a) == expected);
+    std::string text = Z3_benchmark_to_smtlib_string(ctx, "roundtrip", nullptr, nullptr, nullptr, 0, nullptr, a);
+    std::cout << text << "\n";
+
+    Z3_context ctx2 = Z3_mk_context(nullptr);
+    Z3_set_error_handler(ctx2, setError);
+    is_error = false;
+    Z3_ast_vector v = Z3_parse_smtlib2_string(ctx2, text.c_str(), 0, nullptr, nullptr, 0, nullptr, nullptr);
+    ENSURE(!is_error);
+    Z3_ast_vector_inc_ref(ctx2, v);
+    Z3_solver s = Z3_mk_solver(ctx2);
+    Z3_solver_inc_ref(ctx2, s);
+    for (unsigned i = 0; i < Z3_ast_vector_size(ctx2, v); ++i)
+        Z3_solver_assert(ctx2, s, Z3_ast_vector_get(ctx2, v, i));
+    ENSURE(Z3_solver_check(ctx2, s) == expected);
+    Z3_solver_dec_ref(ctx2, s);
+    Z3_ast_vector_dec_ref(ctx2, v);
+    Z3_del_context(ctx2);
+}
+
+void test_benchmark_decl_names() {
+    Z3_context ctx = Z3_mk_context(nullptr);
+    Z3_sort int_sort = Z3_mk_int_sort(ctx);
+    Z3_sort real_sort = Z3_mk_real_sort(ctx);
+    auto mk_const = [&](char const* name, Z3_sort s) {
+        return Z3_mk_const(ctx, Z3_mk_string_symbol(ctx, name), s);
+    };
+    Z3_ast xi = mk_const("x", int_sort);
+    Z3_ast xr = mk_const("x", real_sort);
+    Z3_ast x1 = mk_const("x!1", int_sort);
+    Z3_ast xi_eq = Z3_mk_eq(ctx, xi, Z3_mk_int(ctx, 1, int_sort));
+    Z3_ast xr_eq = Z3_mk_eq(ctx, xr, Z3_mk_real(ctx, 1, 2));
+    Z3_ast x1_eq = Z3_mk_eq(ctx, x1, Z3_mk_int(ctx, 5, int_sort));
+    Z3_ast x1_xr = Z3_mk_eq(ctx, Z3_mk_int2real(ctx, x1), xr);
+
+    // x : Int and x : Real are different constants.
+    Z3_ast args1[2] = { xi_eq, xr_eq };
+    test_benchmark_roundtrip(ctx, Z3_mk_and(ctx, 2, args1), Z3_L_TRUE);
+
+    // Renaming x : Real must not reuse the name of the user constant x!1, in either order.
+    Z3_ast args2[4] = { xi_eq, xr_eq, x1_eq, x1_xr };
+    test_benchmark_roundtrip(ctx, Z3_mk_and(ctx, 4, args2), Z3_L_FALSE);
+    Z3_ast args3[4] = { x1_eq, x1_xr, xi_eq, xr_eq };
+    test_benchmark_roundtrip(ctx, Z3_mk_and(ctx, 4, args3), Z3_L_FALSE);
+
+    Z3_del_context(ctx);
+}
+
 void test_builtin_signature_clash() {
     char const* rejected[] = {
         "(declare-fun and (Bool Bool) Int)",
@@ -460,6 +521,7 @@ void tst_smt2print_parse() {
 
     test_symbol_escape();
     test_builtin_signature_clash();
+    test_benchmark_decl_names();
     test_logic_sort_namespace();
 
     // Regression test for GitHub issue #10815:
