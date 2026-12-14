@@ -490,6 +490,10 @@ extern "C" {
     unsigned Z3_API Z3_get_app_num_args(Z3_context c, Z3_app a) {
         LOG_Z3_get_app_num_args(c, a);
         RESET_ERROR_CODE();
+        if (!is_app(reinterpret_cast<ast*>(a))) {
+            SET_ERROR_CODE(Z3_INVALID_ARG, nullptr);
+            return 0;
+        }
         return to_app(a)->get_num_args();
     }
 

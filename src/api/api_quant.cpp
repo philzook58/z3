@@ -491,6 +491,10 @@ extern "C" {
         RESET_ERROR_CODE();
         ast * _a = to_ast(a);
         if (_a->get_kind() == AST_QUANTIFIER) {
+            if (i >= to_quantifier(_a)->get_num_decls()) {
+                SET_ERROR_CODE(Z3_IOB, nullptr);
+                return of_symbol(symbol::null);
+            }
             return of_symbol(to_quantifier(_a)->get_decl_names()[i]);
         }
         else {
@@ -506,6 +510,10 @@ extern "C" {
         RESET_ERROR_CODE();
         ast * _a = to_ast(a);
         if (_a->get_kind() == AST_QUANTIFIER) {
+            if (i >= to_quantifier(_a)->get_num_decls()) {
+                SET_ERROR_CODE(Z3_IOB, nullptr);
+                RETURN_Z3(nullptr);
+            }
             Z3_sort r = of_sort(to_quantifier(_a)->get_decl_sort(i));
             RETURN_Z3(r);
         }
