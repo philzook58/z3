@@ -696,9 +696,10 @@ def is_sort(s : Any) -> bool:
 def _to_sort_ref(s, ctx):
     if z3_debug():
         _z3_assert(isinstance(s, Sort), "Z3 Sort expected")
-    if Z3_is_finite_set_sort(ctx.ref(), s):
-        return FiniteSetSortRef(s, ctx)
     k = _sort_kind(ctx, s)
+    # Finite set sorts have no sort kind of their own
+    if k == Z3_UNKNOWN_SORT and Z3_is_finite_set_sort(ctx.ref(), s):
+        return FiniteSetSortRef(s, ctx)
     if k == Z3_BOOL_SORT:
         return BoolSortRef(s, ctx)
     elif k == Z3_INT_SORT or k == Z3_REAL_SORT:
@@ -1233,11 +1234,11 @@ def _to_expr_ref(a, ctx):
     k = Z3_get_ast_kind(ctx_ref, a)
     if k == Z3_QUANTIFIER_AST:
         return QuantifierRef(a, ctx)
-    # Check for finite set sort before checking sort kind
     s = Z3_get_sort(ctx_ref, a)
-    if Z3_is_finite_set_sort(ctx_ref, s):
-        return FiniteSetRef(a, ctx)
     sk = Z3_get_sort_kind(ctx_ref, s)
+    # Finite set sorts have no sort kind of their own
+    if sk == Z3_UNKNOWN_SORT and Z3_is_finite_set_sort(ctx_ref, s):
+        return FiniteSetRef(a, ctx)
     if sk == Z3_BOOL_SORT:
         return BoolRef(a, ctx)
     if sk == Z3_INT_SORT:
