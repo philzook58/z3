@@ -1116,15 +1116,21 @@ class ExprRef(AstRef):
         >>> (a + 1).decl()
         +
         """
-        if z3_debug():
+        try:
+            d = Z3_get_app_decl(self.ctx_ref(), self.as_ast())
+        except Z3Exception:
             _z3_assert(is_app(self), "Z3 application expected")
-        return FuncDeclRef(Z3_get_app_decl(self.ctx_ref(), self.as_ast()), self.ctx)
+            raise
+        return FuncDeclRef(d, self.ctx)
 
     def kind(self):
         """Return the Z3 internal kind of a function application."""
-        if z3_debug():
+        try:
+            d = Z3_get_app_decl(self.ctx_ref(), self.ast)
+        except Z3Exception:
             _z3_assert(is_app(self), "Z3 application expected")
-        return Z3_get_decl_kind(self.ctx_ref(), Z3_get_app_decl(self.ctx_ref(), self.ast))
+            raise
+        return Z3_get_decl_kind(self.ctx_ref(), d)
         
 
     def num_args(self):
@@ -1139,9 +1145,11 @@ class ExprRef(AstRef):
         >>> t.num_args()
         3
         """
-        if z3_debug():
+        try:
+            return int(Z3_get_app_num_args(self.ctx_ref(), self.as_ast()))
+        except Z3Exception:
             _z3_assert(is_app(self), "Z3 application expected")
-        return int(Z3_get_app_num_args(self.ctx_ref(), self.as_ast()))
+            raise
 
     def arg(self, idx):
         """Return argument `idx` of the application `self`.
@@ -1159,10 +1167,14 @@ class ExprRef(AstRef):
         >>> t.arg(2)
         0
         """
-        if z3_debug():
+        try:
+            a = Z3_get_app_arg(self.ctx_ref(), self.as_ast(), idx)
+        except Z3Exception:
+            # Z3 checks the arguments; explain what went wrong
             _z3_assert(is_app(self), "Z3 application expected")
             _z3_assert(idx < self.num_args(), "Invalid argument index")
-        return _to_expr_ref(Z3_get_app_arg(self.ctx_ref(), self.as_ast(), idx), self.ctx)
+            raise
+        return _to_expr_ref(a, self.ctx)
 
     def children(self):
         """Return a list containing the children of the given expression
@@ -1664,8 +1676,9 @@ class BoolSortRef(SortRef):
             if not is_expr(val):
                 msg = "True, False or Z3 Boolean expression expected. Received %s of type %s"
                 _z3_assert(is_expr(val), msg % (val, type(val)))
-            if not self.eq(val.sort()):
-                _z3_assert(self.eq(val.sort()), "Value cannot be converted into a Z3 Boolean value")
+            # Z3_is_eq_sort is pointer equality; compare without building a SortRef
+            if Z3_get_sort(self.ctx_ref(), val.as_ast()).value != self.ast.value:
+                _z3_assert(False, "Value cannot be converted into a Z3 Boolean value")
         return val
 
     def subsort(self, other):
@@ -2309,9 +2322,11 @@ class QuantifierRef(BoolRef):
         >>> q.var_name(1)
         'y'
         """
-        if z3_debug():
+        try:
+            return _symbol2py(self.ctx, Z3_get_quantifier_bound_name(self.ctx_ref(), self.ast, idx))
+        except Z3Exception:
             _z3_assert(idx < self.num_vars(), "Invalid variable idx")
-        return _symbol2py(self.ctx, Z3_get_quantifier_bound_name(self.ctx_ref(), self.ast, idx))
+            raise
 
     def var_sort(self, idx):
         """Return the sort of a bound variable.
@@ -2325,9 +2340,12 @@ class QuantifierRef(BoolRef):
         >>> q.var_sort(1)
         Real
         """
-        if z3_debug():
+        try:
+            s = Z3_get_quantifier_bound_sort(self.ctx_ref(), self.ast, idx)
+        except Z3Exception:
             _z3_assert(idx < self.num_vars(), "Invalid variable idx")
-        return _to_sort_ref(Z3_get_quantifier_bound_sort(self.ctx_ref(), self.ast, idx), self.ctx)
+            raise
+        return _to_sort_ref(s, self.ctx)
 
     def children(self):
         """Return a list containing a single element self.body()
