@@ -320,6 +320,11 @@ Unchecked = frozenset([ 'Z3_dec_ref', 'Z3_params_dec_ref', 'Z3_model_dec_ref',
 
 def mk_py_wrappers():
     core_py.write("""
+# Z3 calls a context's error handler on every error. The handler installed by
+# Z3_set_error_handler records the error code here, keyed by context, so a wrapper
+# only has to test this dict instead of calling Z3_get_error_code after every call.
+_z3_errors = {}
+
 class Elementaries:
   def __init__(self, f):
     self.f = f
@@ -333,8 +338,18 @@ class Elementaries:
     if err != self.OK:
         raise self.Exception(self.get_error_message(ctx, err))
 
+  def Raise(self, ctx):
+    # Raise the error recorded for ctx, if any. Errors of other contexts stay
+    # recorded for their own threads.
+    err = _z3_errors.pop(ctx.value, None)
+    if err is not None:
+      raise self.Exception(self.get_error_message(ctx, err))
+
 def Z3_set_error_handler(ctx, hndlr, _elems=Elementaries(_lib.Z3_set_error_handler)):
-  ceh = _error_handler_type(hndlr)
+  def _record(c, err, _hndlr=hndlr):
+    _z3_errors[c] = err
+    _hndlr(c, err)
+  ceh = _error_handler_type(_record)
   _elems.f(ctx, ceh)
   _elems.Check(ctx)
   return ceh
@@ -390,8 +405,12 @@ def mk_py_wrapper_single(sig, decode_string=True):
     core_py.write("  %s_elems.f(" % lval)
     display_args_to_z3(params)
     core_py.write(")\n")
-    if len(params) > 0 and param_type(params[0]) == CONTEXT and not name in Unwrapped and not name in Unchecked:
-        core_py.write("  _elems.Check(a0)\n")
+    if len(params) > 0 and param_type(params[0]) == CONTEXT and not name in Unwrapped:
+        if name in Unchecked:
+            # As before, errors of the dec_ref functions are not raised.
+            core_py.write("  if _z3_errors: _z3_errors.pop(a0.value, None)\n")
+        else:
+            core_py.write("  if _z3_errors: _elems.Raise(a0)\n")
     if result == STRING and decode_string:
         core_py.write("  return _to_pystr(r)\n")
     elif result != VOID:
