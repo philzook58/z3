@@ -19,6 +19,7 @@ Abstract:
 
 --*/
 #include "ast/simplifiers/bv_canonical_sums.h"
+#include "ast/ast_lt.h"
 #include "ast/ast_util.h"
 #include "ast/rewriter/maximize_ac_sharing.h"
 #include "ast/rewriter/rewriter_def.h"
@@ -116,17 +117,22 @@ namespace bv {
         decision guard(ptr_vector<expr> const& fmls, unsigned max_bits, unsigned& gb, unsigned& ga, uint64_t& bits);
     };
 
-    // The order of the leaves: by the id of their base in the manager of the
-    // assertions (m_order maps a translated base to it), then by width.
+    // The order of the leaves: structural order on their base (so the canonical
+    // form does not depend on AST id allocation or reuse in the manager), with
+    // the original manager id as a fallback tie-breaker, then by width.
     unsigned canonical_sums::imp::key(expr* e) const {
         unsigned k;
         return m_order.find(e, k) ? k : e->get_id();
     }
 
     bool canonical_sums::imp::leaf_lt(leaf const& a, leaf const& b) const {
-        unsigned ka = key(a.base), kb = key(b.base);
-        if (ka != kb)
-            return ka < kb;
+        if (a.base != b.base) {
+            if (lt(a.base, b.base))
+                return true;
+            if (lt(b.base, a.base))
+                return false;
+            return key(a.base) < key(b.base);
+        }
         return a.eff < b.eff;
     }
 

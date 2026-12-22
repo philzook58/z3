@@ -420,27 +420,17 @@ static void tst_shared_chain() {
     }
 }
 
-// The leaves of x and u are in the same order, by base, at width 4 and 8 and whatever
-// their form: x, its low extract, the zero extension of its low extract. The order
-// is by the id of the base, so u is chosen with its id between those of x and of
-// ((_ extract 3 0) x): ordered by the extract, the 8-bit sum would differ.
+// The leaves of x and y are in the same order, by base, at width 4 and 8 and whatever
+// their form: x, its low extract, the zero extension of its low extract. Structurally
+// x < y < ((_ extract 3 0) x) (0-arg constants compare by name, and 0 args < 1 arg):
+// ordered by the extract, the 8-bit sum would differ.
 static void tst_width_order() {
     ctx_t c;
     Z3_context ctx = c.ctx;
     Z3_sort s8 = Z3_mk_bv_sort(ctx, 8), s4 = Z3_mk_bv_sort(ctx, 4);
     Z3_ast x = Z3_mk_const(ctx, Z3_mk_string_symbol(ctx, "x"), s8);
-    std::vector<Z3_ast> us;
-    for (unsigned i = 0; i < 8; ++i)
-        us.push_back(Z3_mk_const(ctx, Z3_mk_string_symbol(ctx, ("u" + std::to_string(i)).c_str()), s4));
+    Z3_ast u = Z3_mk_const(ctx, Z3_mk_string_symbol(ctx, "y"), s4);
     Z3_ast ex = Z3_mk_extract(ctx, 3, 0, x);
-    unsigned ix = Z3_get_ast_id(ctx, x), ie = Z3_get_ast_id(ctx, ex);
-    Z3_ast u = nullptr;
-    for (Z3_ast t : us) {
-        unsigned iu = Z3_get_ast_id(ctx, t);
-        if ((ix < iu && iu < ie) || (ie < iu && iu < ix))
-            u = t;
-    }
-    ENSURE(u);
     Z3_ast w = Z3_mk_const(ctx, Z3_mk_string_symbol(ctx, "w"), s8);
     Z3_ast v = Z3_mk_const(ctx, Z3_mk_string_symbol(ctx, "v"), s4);
     Z3_ast fs[3] = {
@@ -459,8 +449,7 @@ static void tst_width_order() {
     ENSURE(Z3_apply_result_get_num_subgoals(ctx, r) == 1);
     Z3_goal o = Z3_apply_result_get_subgoal(ctx, r, 0);
     ENSURE(Z3_goal_size(ctx, o) == 3);
-    std::string su = Z3_ast_to_string(ctx, u);
-    std::string expected = ix < Z3_get_ast_id(ctx, u) ? "x " + su : su + " x";
+    std::string expected = "x y";
     for (unsigned i = 0; i < 3; ++i) {
         Z3_ast f = Z3_goal_formula(ctx, o, i);
         std::vector<std::string> bs = chain_bases(ctx, f);
@@ -706,6 +695,57 @@ static void tst_size_guard_rlimit() {
     }
 }
 
+// Leaf ordering must not depend on AST id allocation or reuse order.
+static void tst_id_order_independent() {
+    auto canonical_str = [](bool reverse_precreate) {
+        ctx_t c;
+        Z3_context ctx = c.ctx;
+        Z3_sort s8 = Z3_mk_bv_sort(ctx, 8);
+        Z3_ast a = Z3_mk_const(ctx, Z3_mk_string_symbol(ctx, "a"), s8);
+        if (reverse_precreate) {
+            for (int i = 7; i >= 0; --i) {
+                Z3_ast ex = Z3_mk_extract(ctx, i, i, a);
+                Z3_inc_ref(ctx, ex);
+                Z3_dec_ref(ctx, ex);
+            }
+        }
+        else {
+            for (int i = 0; i < 8; ++i) {
+                Z3_ast ex = Z3_mk_extract(ctx, i, i, a);
+                Z3_inc_ref(ctx, ex);
+                Z3_dec_ref(ctx, ex);
+            }
+        }
+        // Build sum of zero-extended bit extracts in forward order; if leaves
+        // were ordered by recycled AST ids, the two runs would differ.
+        Z3_ast sum = Z3_mk_int(ctx, 0, s8);
+        for (unsigned i = 0; i < 8; ++i) {
+            Z3_ast bit = Z3_mk_zero_ext(ctx, 7, Z3_mk_extract(ctx, i, i, a));
+            sum = Z3_mk_bvadd(ctx, sum, bit);
+        }
+        Z3_ast f = Z3_mk_bvult(ctx, sum, Z3_mk_int(ctx, 5, s8));
+        Z3_goal g = Z3_mk_goal(ctx, false, false, false);
+        Z3_goal_inc_ref(ctx, g);
+        Z3_goal_assert(ctx, g, f);
+        Z3_tactic t = mk_tactic(ctx, "bv-canonical-sums", false);
+        Z3_apply_result r = Z3_tactic_apply(ctx, t, g);
+        Z3_apply_result_inc_ref(ctx, r);
+        ENSURE(Z3_apply_result_get_num_subgoals(ctx, r) == 1);
+        Z3_goal sg = Z3_apply_result_get_subgoal(ctx, r, 0);
+        ENSURE(Z3_goal_size(ctx, sg) == 1);
+        std::string out = Z3_ast_to_string(ctx, Z3_goal_formula(ctx, sg, 0));
+        Z3_apply_result_dec_ref(ctx, r);
+        Z3_tactic_dec_ref(ctx, t);
+        Z3_goal_dec_ref(ctx, g);
+        return out;
+    };
+    std::string fwd = canonical_str(false);
+    std::string rev = canonical_str(true);
+    if (fwd != rev)
+        std::cerr << "fwd: " << fwd << "\nrev: " << rev << "\n";
+    ENSURE(fwd == rev);
+}
+
 void tst_bv_canonical_sums() {
     tst_equivalent();
     tst_one_bit();
@@ -719,4 +759,5 @@ void tst_bv_canonical_sums() {
     tst_size_guard();
     tst_size_guard_no_trace();
     tst_size_guard_rlimit();
+    tst_id_order_independent();
 }
