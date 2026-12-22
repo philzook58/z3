@@ -223,7 +223,7 @@ class smt_printer {
         symbol sym = m_renaming.get_symbol(d->get_name(), d->is_skolem());
         if (d->get_family_id() == m_dt_fid) {
             datatype_util util(m_manager);
-            if (util.is_recognizer(d)) {
+            if (util.is_recognizer(d) || util.is_update_field(d)) {
                 visit_params(false, sym, d->get_num_parameters(), d->get_parameters());
             }
             else {

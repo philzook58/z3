@@ -587,4 +587,41 @@ void tst_smt2print_parse() {
         ENSURE(resp.find("unsat") != std::string::npos);
         ENSURE(resp.find("unknown") == std::string::npos);
     }
+
+    // Regression test for datatype update-field in Z3_benchmark_to_smtlib_string:
+    // the accessor parameter must be printed as (_ update-field <field>) so the
+    // exported benchmark parses back cleanly.
+    {
+        Z3_context ctx = Z3_mk_context(nullptr);
+        Z3_set_error_handler(ctx, setError);
+        is_error = false;
+        Z3_symbol field_names[2] = {
+            Z3_mk_string_symbol(ctx, "x"),
+            Z3_mk_string_symbol(ctx, "y")
+        };
+        Z3_sort field_sorts[2] = { Z3_mk_int_sort(ctx), Z3_mk_int_sort(ctx) };
+        unsigned sort_refs[2] = { 0, 0 };
+        Z3_constructor mk = Z3_mk_constructor(
+            ctx,
+            Z3_mk_string_symbol(ctx, "mk"),
+            Z3_mk_string_symbol(ctx, "is_mk"),
+            2, field_names, field_sorts, sort_refs);
+        Z3_sort P = Z3_mk_datatype(ctx, Z3_mk_string_symbol(ctx, "P"), 1, &mk);
+        Z3_func_decl ctor = nullptr, tester = nullptr, accs[2] = { nullptr, nullptr };
+        Z3_query_constructor(ctx, mk, 2, &ctor, &tester, accs);
+        Z3_ast p = Z3_mk_const(ctx, Z3_mk_string_symbol(ctx, "p"), P);
+        Z3_ast one = Z3_mk_int(ctx, 1, Z3_mk_int_sort(ctx));
+        Z3_ast two = Z3_mk_int(ctx, 2, Z3_mk_int_sort(ctx));
+        Z3_ast upd = Z3_datatype_update_field(ctx, accs[0], p, one);
+        Z3_ast x_upd = Z3_mk_app(ctx, accs[0], 1, &upd);
+        Z3_ast eq = Z3_mk_eq(ctx, x_upd, two);
+        Z3_ast_vector av = Z3_mk_ast_vector(ctx);
+        Z3_ast_vector_inc_ref(ctx, av);
+        Z3_ast_vector_push(ctx, av, eq);
+        test_print(ctx, av);
+        ENSURE(!is_error);
+        Z3_ast_vector_dec_ref(ctx, av);
+        Z3_del_constructor(ctx, mk);
+        Z3_del_context(ctx);
+    }
 }
