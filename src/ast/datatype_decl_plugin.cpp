@@ -659,19 +659,34 @@ namespace datatype {
         bool plugin::is_value_visit(bool unique, expr * arg, ptr_buffer<app> & todo) const {
             if (!is_app(arg))
                 return false;
-            family_id fid = to_app(arg)->get_family_id();
+            app* a = to_app(arg);
+            unsigned cached = unique ? a->get_is_unique_value_cache() : a->get_is_value_cache();
+            if (cached != 0)
+                return cached == 2;
+            if (!a->is_ground()) {
+                if (unique) a->set_is_unique_value_cache(false);
+                else a->set_is_value_cache(false);
+                return false;
+            }
+            family_id fid = a->get_family_id();
             if (fid == m_family_id) {
-                if (!u().is_constructor(to_app(arg)))
+                if (!u().is_constructor(a)) {
+                    if (unique) a->set_is_unique_value_cache(false);
+                    else a->set_is_value_cache(false);
                     return false;
-                if (to_app(arg)->get_num_args() == 0)
+                }
+                if (a->get_num_args() == 0) {
+                    if (unique) a->set_is_unique_value_cache(true);
+                    else a->set_is_value_cache(true);
                     return true;
-                todo.push_back(to_app(arg));
+                }
+                todo.push_back(a);
                 return true;
             }
             else if (unique)
-                return m_manager->is_unique_value(arg);
+                return m_manager->is_unique_value(a);
             else 
-                return m_manager->is_value(arg);
+                return m_manager->is_value(a);
         }
         
         bool plugin::is_value_aux(bool unique, app * e) const {
@@ -680,26 +695,35 @@ namespace datatype {
                 return false;
             if (e->get_num_args() == 0)
                 return true;
-            // REMARK: if the following check is too expensive, we should
-            // cache the values in the decl::plugin.
             ptr_buffer<app> todo;
-            // potentially expensive check for common sub-expressions.
             for (expr* arg : *e) {
                 if (!is_value_visit(unique, arg, todo)) {
                     TRACE(dt_is_value, tout << "not-value:\n" << mk_ismt2_pp(arg, *m_manager) << "\n";);
                     return false;
                 }
             }
+            if (todo.empty())
+                return true;
+            obj_hashtable<app> visited;
+            ptr_vector<app> seen;
             while (!todo.empty()) {
                 app * curr = todo.back();
                 SASSERT(u().is_constructor(curr));
                 todo.pop_back();
+                if (visited.contains(curr))
+                    continue;
+                visited.insert(curr);
+                seen.push_back(curr);
                 for (expr* arg : *curr) {
                     if (!is_value_visit(unique, arg, todo)) {
                         TRACE(dt_is_value, tout << "not-value:\n" << mk_ismt2_pp(arg, *m_manager) << "\n";);
                         return false;
                     }
                 }
+            }
+            for (app* a : seen) {
+                if (unique) a->set_is_unique_value_cache(true);
+                else a->set_is_value_cache(true);
             }
             return true;
         }

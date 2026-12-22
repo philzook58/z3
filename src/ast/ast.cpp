@@ -1582,21 +1582,37 @@ decl_plugin * ast_manager::get_plugin(family_id fid) const {
 
 
 bool ast_manager::is_value(expr* e) const {
-    decl_plugin const * p = nullptr;
-    if (is_app(e)) {
-        p = get_plugin(to_app(e)->get_family_id());
-        return p && p->is_value(to_app(e));
+    if (!is_app(e))
+        return false;
+    app* a = to_app(e);
+    unsigned cached = a->get_is_value_cache();
+    if (cached != 0)
+        return cached == 2;
+    if (!a->is_ground()) {
+        a->set_is_value_cache(false);
+        return false;
     }
-    return false;
+    decl_plugin const * p = get_plugin(a->get_family_id());
+    bool r = p && p->is_value(a);
+    a->set_is_value_cache(r);
+    return r;
 }
 
 bool ast_manager::is_unique_value(expr* e) const {
-    decl_plugin const * p = nullptr;
-    if (is_app(e)) {
-        p = get_plugin(to_app(e)->get_family_id());
-        return p && p->is_unique_value(to_app(e));
+    if (!is_app(e))
+        return false;
+    app* a = to_app(e);
+    unsigned cached = a->get_is_unique_value_cache();
+    if (cached != 0)
+        return cached == 2;
+    if (!a->is_ground()) {
+        a->set_is_unique_value_cache(false);
+        return false;
     }
-    return false;
+    decl_plugin const * p = get_plugin(a->get_family_id());
+    bool r = p && p->is_unique_value(a);
+    a->set_is_unique_value_cache(r);
+    return r;
 }
 
 bool ast_manager::are_equal(expr * a, expr * b) const {

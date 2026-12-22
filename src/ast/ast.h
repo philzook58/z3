@@ -750,7 +750,10 @@ struct app_flags {
     unsigned     m_ground:1;   // application does not have free variables or nested quantifiers.
     unsigned     m_has_quantifiers:1; // application has nested quantifiers.
     unsigned     m_has_labels:1; // application has nested labels.
-    app_flags() : m_depth(1), m_ground(1), m_has_quantifiers(0), m_has_labels(0) {}
+    unsigned     m_is_value:2; // 0 = unknown, 1 = false, 2 = true
+    unsigned     m_is_unique_value:2; // 0 = unknown, 1 = false, 2 = true
+    app_flags() : m_depth(1), m_ground(1), m_has_quantifiers(0), m_has_labels(0),
+                  m_is_value(0), m_is_unique_value(0) {}
 };
 
 class app : public expr {
@@ -791,6 +794,10 @@ public:
     bool is_ground() const { return m_flags.m_ground; }
     bool has_quantifiers() const { return m_flags.m_has_quantifiers; }
     bool has_labels() const { return m_flags.m_has_labels; }
+    unsigned get_is_value_cache() const { return m_flags.m_is_value; }
+    void set_is_value_cache(bool v) { m_flags.m_is_value = v ? 2 : 1; }
+    unsigned get_is_unique_value_cache() const { return m_flags.m_is_unique_value; }
+    void set_is_unique_value_cache(bool v) { m_flags.m_is_unique_value = v ? 2 : 1; }
 };
 
 // -----------------------------------

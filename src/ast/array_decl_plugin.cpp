@@ -583,18 +583,51 @@ bool array_decl_plugin::is_fully_interp(sort * s) const {
 bool array_decl_plugin::is_value(app * _e) const {
     expr* e = _e;
     array_util u(*m_manager);
+    ptr_vector<app> chain;
+    bool res = false;
     while (true) {
-        if (u.is_const(e, e))
-            return m_manager->is_value(e);
-        if (u.is_store(e)) {            
-            for (unsigned i = 1; i < to_app(e)->get_num_args(); ++i)
-                if (!m_manager->is_value(to_app(e)->get_arg(i)))
-                    return false;
-            e = to_app(e)->get_arg(0);
+        if (!is_app(e)) {
+            res = false;
+            break;
+        }
+        app* a = to_app(e);
+        if (a->get_family_id() != m_family_id) {
+            res = false;
+            break;
+        }
+        unsigned cached = a->get_is_value_cache();
+        if (cached != 0) {
+            res = (cached == 2);
+            break;
+        }
+        expr* val = nullptr;
+        if (u.is_const(a, val)) {
+            res = m_manager->is_value(val);
+            chain.push_back(a);
+            break;
+        }
+        if (u.is_store(a)) {
+            bool args_ok = true;
+            for (unsigned i = 1; i < a->get_num_args(); ++i) {
+                if (!m_manager->is_value(a->get_arg(i))) {
+                    args_ok = false;
+                    break;
+                }
+            }
+            chain.push_back(a);
+            if (!args_ok) {
+                res = false;
+                break;
+            }
+            e = a->get_arg(0);
             continue;
         }
-        return false;
+        res = false;
+        break;
     }
+    for (app* a : chain)
+        a->set_is_value_cache(res);
+    return res;
 }
 
 bool array_decl_plugin::is_unique_value(app* _e) const {

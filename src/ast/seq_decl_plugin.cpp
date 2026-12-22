@@ -759,19 +759,45 @@ bool seq_decl_plugin::is_value(app* e) const {
     // can otherwise drive recursion deep enough to overflow the native
     // stack (#11042), regardless of whether the chain is left- or
     // right-associated.
+    if (is_app_of(e, m_family_id, OP_SEQ_EMPTY) ||
+        is_app_of(e, m_family_id, OP_STRING_CONST))
+        return true;
+    if (is_app_of(e, m_family_id, OP_SEQ_UNIT))
+        return m_manager->is_value(e->get_arg(0));
+    if (!is_app_of(e, m_family_id, OP_SEQ_CONCAT))
+        return false;
     ptr_vector<app> todo;
+    obj_hashtable<app> visited;
+    ptr_vector<app> seen;
     todo.push_back(e);
     while (!todo.empty()) {
         app* a = todo.back();
         todo.pop_back();
-        if (is_app_of(a, m_family_id, OP_SEQ_EMPTY)) 
+        if (a->get_family_id() != m_family_id)
+            return false;
+        unsigned cached = a->get_is_value_cache();
+        if (cached != 0) {
+            if (cached != 2)
+                return false;
             continue;
-        if (is_app_of(a, m_family_id, OP_STRING_CONST)) 
+        }
+        if (is_app_of(a, m_family_id, OP_SEQ_EMPTY) ||
+            is_app_of(a, m_family_id, OP_STRING_CONST)) {
+            a->set_is_value_cache(true);
             continue;
-        if (is_app_of(a, m_family_id, OP_SEQ_UNIT) &&
-            m_manager->is_value(a->get_arg(0))) 
+        }
+        if (is_app_of(a, m_family_id, OP_SEQ_UNIT)) {
+            bool ok = m_manager->is_value(a->get_arg(0));
+            a->set_is_value_cache(ok);
+            if (!ok)
+                return false;
             continue;
+        }
         if (is_app_of(a, m_family_id, OP_SEQ_CONCAT)) {
+            if (visited.contains(a))
+                continue;
+            visited.insert(a);
+            seen.push_back(a);
             for (expr* arg : *a) {
                 if (!is_app(arg))
                     return false;
@@ -779,8 +805,11 @@ bool seq_decl_plugin::is_value(app* e) const {
             }
             continue;
         }
+        a->set_is_value_cache(false);
         return false;
     }
+    for (app* a : seen)
+        a->set_is_value_cache(true);
     return true;
 }
 

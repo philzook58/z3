@@ -21,7 +21,10 @@ Revision History:
 #include "ast/ast_translation.h"
 #include "ast/ast_smt2_pp.h"
 #include "ast/arith_decl_plugin.h"
+#include "ast/array_decl_plugin.h"
 #include "ast/bv_decl_plugin.h"
+#include "ast/datatype_decl_plugin.h"
+#include "ast/seq_decl_plugin.h"
 #include "ast/reg_decl_plugins.h"
 #include <sstream>
 
@@ -343,6 +346,83 @@ static void tst_ignore_binder_names() {
     }
 }
 
+static void tst_is_value_cache() {
+    ast_manager m;
+    reg_decl_plugins(m);
+    arith_util arith(m);
+    array_util arr(m);
+    seq_util seq(m);
+    datatype::util dt(m);
+
+    sort_ref int_s(arith.mk_int(), m);
+    sort_ref arr_s(arr.mk_array_sort(int_s, int_s), m);
+
+    // Deep store chain (both value and non-value)
+    expr_ref mem(arr.mk_const_array(arr_s, arith.mk_int(0)), m);
+    for (int i = 0; i < 4000; ++i) {
+        expr_ref k(arith.mk_int(i), m);
+        expr_ref v(arith.mk_int(i + 1), m);
+        expr* args[3] = { mem, k, v };
+        mem = arr.mk_store(3, args);
+    }
+    ENSURE(m.is_value(mem));
+    ENSURE(to_app(mem)->get_is_value_cache() == 2);
+    ENSURE(to_app(to_app(mem)->get_arg(0))->get_is_value_cache() == 2);
+
+    expr_ref sym_arr(m.mk_const(symbol("a"), arr_s), m);
+    expr_ref bad_mem(sym_arr, m);
+    for (int i = 0; i < 100; ++i) {
+        expr_ref k(arith.mk_int(i), m);
+        expr_ref v(arith.mk_int(i), m);
+        expr* args[3] = { bad_mem, k, v };
+        bad_mem = arr.mk_store(3, args);
+    }
+    ENSURE(!m.is_value(bad_mem));
+    ENSURE(to_app(bad_mem)->get_is_value_cache() == 1);
+    ENSURE(to_app(to_app(bad_mem)->get_arg(0))->get_is_value_cache() == 1);
+
+    // Shared exponential datatype DAG (2^40 paths if not deduplicated/cached)
+    datatype::decl::plugin* dtp = static_cast<datatype::decl::plugin*>(m.get_plugin(dt.get_family_id()));
+    accessor_decl* leaf_accs[1] = { mk_accessor_decl(m, symbol("val"), type_ref(int_s.get())) };
+    accessor_decl* node_accs[2] = {
+        mk_accessor_decl(m, symbol("left"), type_ref(0)),
+        mk_accessor_decl(m, symbol("right"), type_ref(0))
+    };
+    constructor_decl* cs[2] = {
+        mk_constructor_decl(symbol("leaf"), symbol("is_leaf"), 1, leaf_accs),
+        mk_constructor_decl(symbol("node"), symbol("is_node"), 2, node_accs)
+    };
+    datatype_decl* tree_decl = mk_datatype_decl(dt, symbol("Tree"), 0, nullptr, 2, cs);
+    sort_ref_vector dt_sorts(m);
+    ENSURE(dtp->mk_datatypes(1, &tree_decl, 0, nullptr, dt_sorts));
+    sort* tree_s = dt_sorts.get(0);
+    ptr_vector<func_decl> const& ctors = *dt.get_datatype_constructors(tree_s);
+    func_decl* leaf_f = ctors[0];
+    func_decl* node_f = ctors[1];
+
+    expr_ref t_val(m.mk_app(leaf_f, arith.mk_int(1)), m);
+    expr_ref x_sym(m.mk_const(symbol("x"), int_s), m);
+    expr_ref t_sym(m.mk_app(leaf_f, x_sym), m);
+    for (int i = 0; i < 40; ++i) {
+        t_val = m.mk_app(node_f, t_val, t_val);
+        t_sym = m.mk_app(node_f, t_sym, t_sym);
+    }
+    ENSURE(m.is_value(t_val));
+    ENSURE(m.is_unique_value(t_val));
+    ENSURE(!m.is_value(t_sym));
+    ENSURE(!m.is_unique_value(t_sym));
+
+    // Shared exponential sequence concat DAG
+    expr_ref s_val(seq.str.mk_unit(arith.mk_int(1)), m);
+    expr_ref s_sym(seq.str.mk_unit(x_sym), m);
+    for (int i = 0; i < 40; ++i) {
+        s_val = seq.str.mk_concat(s_val, s_val);
+        s_sym = seq.str.mk_concat(s_sym, s_sym);
+    }
+    ENSURE(m.is_value(s_val));
+    ENSURE(!m.is_value(s_sym));
+}
+
 void tst_ast() {
     TRACE(ast, 
           tout << "sizeof(ast):  " << sizeof(ast) << "\n";
@@ -364,4 +444,5 @@ void tst_ast() {
     tst_polymorphic_roots();
     tst_sort_name_collision();
     tst_ignore_binder_names();
+    tst_is_value_cache();
 }
