@@ -962,6 +962,40 @@ static void test_nary_probe() {
     Z3_del_context(ctx);
 }
 
+static void test_recfun_translate_preserves_flag() {
+    Z3_config cfg = Z3_mk_config();
+    Z3_context ctx = Z3_mk_context(cfg);
+    Z3_context src = Z3_mk_context(cfg);
+    Z3_del_config(cfg);
+
+    Z3_solver solver = Z3_mk_solver(ctx);
+    Z3_solver_inc_ref(ctx, solver);
+    Z3_solver_from_string(ctx, solver,
+        "(declare-datatypes ((L 0)) (((Nil) (Cons (hd Int) (tl L)))))"
+        "(define-fun-rec app ((a L) (b L)) L (ite ((_ is Nil) a) b (Cons (hd a) (app (tl a) b))))"
+        "(define-fun-rec rev ((a L)) L (ite ((_ is Nil) a) Nil (app (rev (tl a)) (Cons (hd a) Nil))))"
+        "(declare-const a L)"
+        "(declare-const b L)"
+        "(assert (distinct (rev (app a b)) (app (rev a) (rev b))))");
+
+    // Translating a term from a context without recursive definitions must not
+    // clear m_has_rec_defs in the destination context.
+    Z3_ast five = Z3_mk_int(src, 5, Z3_mk_int_sort(src));
+    Z3_ast translated = Z3_translate(src, five, ctx);
+    ENSURE(translated != nullptr);
+
+    Z3_params params = Z3_mk_params(ctx);
+    Z3_params_inc_ref(ctx, params);
+    Z3_params_set_uint(ctx, params, Z3_mk_string_symbol(ctx, "timeout"), 2000);
+    Z3_solver_set_params(ctx, solver, params);
+    ENSURE(Z3_solver_check(ctx, solver) == Z3_L_TRUE);
+
+    Z3_params_dec_ref(ctx, params);
+    Z3_solver_dec_ref(ctx, solver);
+    Z3_del_context(src);
+    Z3_del_context(ctx);
+}
+
 static void test_ignore_binder_names() {
     for (char const* value : { "default", "false", "true" }) {
         Z3_config cfg = Z3_mk_config();
@@ -1625,6 +1659,7 @@ static void test_max_with_nl_blocker();
 static void test_max_with_nl_giveup();
 
 void tst_api() {
+    test_recfun_translate_preserves_flag();
     test_euf_completion_preserves_equivalence();
     test_ignore_binder_names();
     test_intblast_final_check_term_lifetime();

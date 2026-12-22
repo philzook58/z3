@@ -453,9 +453,9 @@ namespace recfun {
                 def* d = v->copy(u(), tr);
                 m_defs.insert(f, d);
                 for (case_def & c : d->get_cases())
-                    m_case_defs.insert(c.get_decl(), &c);                    
+                    m_case_defs.insert(c.get_decl(), &c);
             }
-            m_has_rec_defs = other->m_has_rec_defs;
+            m_has_rec_defs |= other->m_has_rec_defs;
         }
 
         promise_def plugin::ensure_def(symbol const& name, unsigned n, sort *const * params, sort * range, bool is_generated) {
