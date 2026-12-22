@@ -5791,6 +5791,8 @@ extern "C" {
        The expressions in \c to can have free variables. The free variable in \c to at index 0
        refers to the first argument of \c from, the free variable at index 1 corresponds to the second argument.
 
+       Function parameters of array map and as-array are substituted pointwise.
+
        def_API('Z3_substitute_funs', AST, (_in(CONTEXT), _in(AST), _in(UINT), _in_array(2, FUNC_DECL), _in_array(2, AST)))
     */
     Z3_ast Z3_API Z3_substitute_funs(Z3_context c,

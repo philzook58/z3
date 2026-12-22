@@ -1624,7 +1624,65 @@ static void test_intblast_bit_operators();
 static void test_max_with_nl_blocker();
 static void test_max_with_nl_giveup();
 
+static void test_substitute_array_functions() {
+    Z3_context ctx = Z3_mk_context(nullptr);
+    Z3_sort integer = Z3_mk_int_sort(ctx);
+    Z3_sort domains[] = { integer, integer };
+    Z3_func_decl f = Z3_mk_func_decl(ctx, Z3_mk_string_symbol(ctx, "f"), 2, domains, integer);
+    Z3_ast v0 = Z3_mk_bound(ctx, 0, integer);
+    Z3_ast v1 = Z3_mk_bound(ctx, 1, integer);
+    Z3_ast args[] = { v0, v1 };
+    Z3_ast replacement = Z3_mk_sub(ctx, 2, args);
+    Z3_ast seven = Z3_mk_int(ctx, 7, integer);
+    Z3_ast four = Z3_mk_int(ctx, 4, integer);
+    Z3_ast three = Z3_mk_int(ctx, 3, integer);
+    Z3_ast arrays[] = { Z3_mk_const_array(ctx, integer, seven), Z3_mk_const_array(ctx, integer, four) };
+    Z3_ast mapped = Z3_mk_map(ctx, f, 2, arrays);
+    Z3_ast indexed = Z3_mk_as_array(ctx, f);
+    Z3_ast indices[] = { seven, four };
+
+    // Test both argument order and substitution inside declaration parameters.
+    Z3_ast updated = Z3_substitute_funs(ctx, mapped, 1, &f, &replacement);
+    ENSURE(Z3_is_eq_ast(ctx, Z3_simplify(ctx, Z3_mk_select(ctx, updated, four)), three));
+    updated = Z3_substitute_funs(ctx, indexed, 1, &f, &replacement);
+    ENSURE(Z3_is_eq_ast(ctx, Z3_simplify(ctx, Z3_mk_select_n(ctx, updated, 2, indices)), three));
+
+    // The declaration parameter of an outer map can itself be a map.
+    Z3_func_decl map_decl = Z3_get_app_decl(ctx, Z3_to_app(ctx, mapped));
+    Z3_ast outer_arrays[] = {
+        Z3_mk_const_array(ctx, integer, arrays[0]), Z3_mk_const_array(ctx, integer, arrays[1])
+    };
+    Z3_ast nested = Z3_mk_map(ctx, map_decl, 2, outer_arrays);
+    updated = Z3_substitute_funs(ctx, nested, 1, &f, &replacement);
+    Z3_ast inner = Z3_mk_select(ctx, updated, four);
+    ENSURE(Z3_is_eq_ast(ctx, Z3_simplify(ctx, Z3_mk_select(ctx, inner, seven)), three));
+
+    // Keep both an array operand and a free variable in the replacement in
+    // scope when introducing the new lambda binder.
+    Z3_sort array_sort = Z3_get_sort(ctx, arrays[0]);
+    Z3_ast bound_array = Z3_mk_bound(ctx, 0, array_sort);
+    Z3_sort binder_sorts[] = { integer, array_sort };
+    Z3_symbol names[] = { Z3_mk_string_symbol(ctx, "x"), Z3_mk_string_symbol(ctx, "a") };
+    Z3_ast operands[] = { bound_array, arrays[1] };
+    Z3_ast lambda = Z3_mk_lambda(ctx, 2, binder_sorts, names, Z3_mk_map(ctx, f, 2, operands));
+    Z3_ast ambient = Z3_mk_bound(ctx, 2, integer);
+    Z3_ast sum[] = { replacement, ambient };
+    replacement = Z3_mk_add(ctx, 2, sum);
+    // The ambient variable at index 2 remains free beneath the two original
+    // binders and must still be at index 2 after selecting from the map.
+    updated = Z3_substitute_funs(ctx, lambda, 1, &f, &replacement);
+    inner = Z3_get_quantifier_body(ctx, updated);
+    Z3_ast selected = Z3_simplify(ctx, Z3_mk_select(ctx, inner, four));
+    Z3_ast expected_args[] = { Z3_mk_select(ctx, bound_array, four), four, ambient };
+    Z3_ast expected_sub = Z3_mk_sub(ctx, 2, expected_args);
+    Z3_ast expected_sum[] = { expected_sub, ambient };
+    Z3_ast expected = Z3_simplify(ctx, Z3_mk_add(ctx, 2, expected_sum));
+    ENSURE(Z3_is_eq_ast(ctx, selected, expected));
+    Z3_del_context(ctx);
+}
+
 void tst_api() {
+    test_substitute_array_functions();
     test_euf_completion_preserves_equivalence();
     test_ignore_binder_names();
     test_intblast_final_check_term_lifetime();

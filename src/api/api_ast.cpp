@@ -47,6 +47,66 @@ Revision History:
 
 extern bool is_numeral_sort(Z3_context c, Z3_sort ty);
 
+// Expand affected array operators pointwise so that their declaration
+// parameter can be replaced by an arbitrary expression.
+static bool substitute_array_function(func_decl* decl, expr_ref_vector const& args,
+                                      obj_map<func_decl, expr*> const& replacements,
+                                      array_util& arrays, var_subst& subst, expr_ref& result) {
+    ast_manager& m = result.m();
+    ptr_buffer<func_decl> operators;
+    expr* body = nullptr;
+    func_decl* f = nullptr;
+    while (arrays.is_map(decl, f) || arrays.is_as_array(decl, f)) {
+        operators.push_back(decl);
+        if (replacements.find(f, body))
+            break;
+        decl = f;
+    }
+    if (!body)
+        return false;
+
+    var_shifter shift(m);
+    expr_ref_vector operands(args);
+    unsigned depth = 0;
+    for (func_decl* op : operators) {
+        sort* array_sort = op->get_range();
+        unsigned arity = get_array_arity(array_sort);
+        expr_ref_vector select_args(m), pointwise_args(m);
+        select_args.push_back(nullptr);
+        for (unsigned i = 0; i < arity; ++i)
+            select_args.push_back(m.mk_var(arity - i - 1, get_array_domain(array_sort, i)));
+        if (arrays.is_as_array(op)) {
+            for (unsigned i = 1; i < select_args.size(); ++i)
+                pointwise_args.push_back(select_args.get(i));
+        }
+        else {
+            expr_ref shifted(m);
+            for (expr* operand : operands) {
+                shift(operand, arity, shifted);
+                select_args.set(0, shifted);
+                pointwise_args.push_back(arrays.mk_select(select_args));
+            }
+        }
+        operands.swap(pointwise_args);
+        depth += arity;
+    }
+
+    // Formal arguments keep their indices. Shift only the other free variables.
+    shift(body, operands.size(), depth, 0, result);
+    result = subst(result, operands);
+    for (unsigned j = operators.size(); j-- > 0;) {
+        sort* array_sort = operators[j]->get_range();
+        ptr_buffer<sort> sorts;
+        svector<symbol> names;
+        for (unsigned i = 0; i < get_array_arity(array_sort); ++i) {
+            sorts.push_back(get_array_domain(array_sort, i));
+            names.push_back(symbol(i));
+        }
+        result = m.mk_lambda(sorts.size(), sorts.data(), names.data(), result);
+    }
+    return true;
+}
+
 extern "C" {
 
     Z3_symbol Z3_API Z3_mk_int_symbol(Z3_context c, int i) {
@@ -973,6 +1033,7 @@ extern "C" {
 
         expr * r = nullptr, *v, *w;
         expr_ref_vector trail(m), args(m);
+        expr_ref array_result(m);
         ptr_vector<expr> todo;
         obj_map<func_decl, expr*> rep;
         obj_map<expr, expr*> cache;
@@ -985,6 +1046,7 @@ extern "C" {
             rep.insert(from[i], to[i]);
         }
 
+        array_util arrays(m);
         var_subst subst(m, false);
         todo.push_back(a);
         while (!todo.empty()) {
@@ -1005,13 +1067,19 @@ extern "C" {
                     }                    
                 }
                 if (todo.size() == sz) {
-                    if (rep.find(to_app(r)->get_decl(), w)) {
+                    func_decl* decl = to_app(r)->get_decl();
+                    if (rep.find(decl, w)) {
                         expr_ref new_v = subst(w, args);
                         v = new_v;
                         trail.push_back(v);
                     }
+                    else if (decl->get_family_id() == arrays.get_family_id() &&
+                             substitute_array_function(decl, args, rep, arrays, subst, array_result)) {
+                        v = array_result;
+                        trail.push_back(v);
+                    }
                     else if (change) {
-                        v = m.mk_app(to_app(r)->get_decl(), args);
+                        v = m.mk_app(decl, args);
                         trail.push_back(v);
                     }
                     else
