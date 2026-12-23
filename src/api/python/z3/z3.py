@@ -219,7 +219,6 @@ class Context:
         self.eh = Z3_set_error_handler(self.ctx, z3_error_handler)
         Z3_set_ast_print_mode(self.ctx, Z3_PRINT_SMTLIB2_COMPLIANT)
         Z3_del_config(conf)
-        self._has_type_vars = False
         self._sort_cache = weakref.WeakValueDictionary()
         self._bool_sort = None
         self._int_sort = None
@@ -229,7 +228,7 @@ class Context:
         self._bool_sort = None
         self._int_sort = None
         self._real_sort = None
-        if getattr(self, '_sort_cache', None) is not None:
+        if getattr(self, "_sort_cache", None) is not None:
             self._sort_cache.clear()
             self._sort_cache = None
         if Z3_del_context is not None and self.owner:
@@ -381,8 +380,6 @@ class Z3PPObject:
 class AstRef(Z3PPObject):
     """AST are Direct Acyclic Graphs (DAGs) used to represent sorts, declarations and expressions."""
 
-    _id = None
-
     def __init__(self, ast, ctx=None):
         self.ast = ast
         self.ctx = _get_ctx(ctx)
@@ -436,11 +433,7 @@ class AstRef(Z3PPObject):
 
     def get_id(self):
         """Return unique identifier for object. It can be used for hash-tables and maps."""
-        i = self._id
-        if i is None:
-            i = Z3_get_ast_id(self.ctx_ref(), self.as_ast())
-            self._id = i
-        return i
+        return Z3_get_ast_id(self.ctx_ref(), self.as_ast())
 
     def ctx_ref(self):
         """Return a reference to the C context where this AST node is stored."""
@@ -614,6 +607,8 @@ class SortRef(AstRef):
         # Z3_sort_to_ast is only a pointer cast, so do it here instead of calling into Z3.
         return Ast.from_buffer_copy(self.ast)
 
+    def get_id(self):
+        return Z3_get_ast_id(self.ctx_ref(), self.as_ast())
 
     _kind = None
     _is_fset = False
@@ -760,7 +755,6 @@ def _to_sort_ref(s, ctx):
     elif k == Z3_CHAR_SORT:
         res = CharSortRef(s, ctx)
     elif k == Z3_TYPE_VAR:
-        ctx._has_type_vars = True
         res = TypeVarRef(s, ctx)
     else:
         res = SortRef(s, ctx)
@@ -815,7 +809,6 @@ def DeclareTypeVar(name, ctx=None):
 
     """
     ctx = _get_ctx(ctx)
-    ctx._has_type_vars = True
     return TypeVarRef(Z3_mk_type_variable(ctx.ref(), to_symbol(name, ctx)), ctx)
 
 
@@ -833,25 +826,13 @@ class FuncDeclRef(AstRef):
     the sort (i.e., type) of each of its arguments. Note that, in Z3,
     a constant is a function with 0 arguments.
     """
-    _domains = None
-    _range = None
-    _arity = None
-    _expr_cls = None
-
-    def __init__(self, ast, ctx=None, domains=None, rng=None, fast_wrap=False):
-        AstRef.__init__(self, ast, ctx)
-        if domains is not None:
-            self._domains = domains
-            self._arity = len(domains)
-        if rng is not None:
-            self._range = rng
-            if fast_wrap:
-                self._expr_cls = _sort_to_expr_cls(rng) or False
 
     def as_ast(self):
         # Z3_func_decl_to_ast is only a pointer cast, so do it here instead of calling into Z3.
         return Ast.from_buffer_copy(self.ast)
 
+    def get_id(self):
+        return Z3_get_ast_id(self.ctx_ref(), self.as_ast())
 
     def as_func_decl(self):
         return self.ast
@@ -875,11 +856,7 @@ class FuncDeclRef(AstRef):
         >>> f.arity()
         2
         """
-        a = self._arity
-        if a is None:
-            a = int(Z3_get_arity(self.ctx_ref(), self.ast))
-            self._arity = a
-        return a
+        return int(Z3_get_arity(self.ctx_ref(), self.ast))
 
     def domain(self, i):
         """Return the sort of the argument `i` of a function declaration.
@@ -891,20 +868,7 @@ class FuncDeclRef(AstRef):
         >>> f.domain(1)
         Real
         """
-        d = self._domains
-        if type(d) is tuple:
-            if 0 <= i < len(d):
-                return d[i]
-            d = dict(enumerate(d))
-            self._domains = d
-        elif d is None:
-            d = {}
-            self._domains = d
-        s = d.get(i)
-        if s is None:
-            s = _to_sort_ref(Z3_get_domain(self.ctx_ref(), self.ast, i), self.ctx)
-            d[i] = s
-        return s
+        return _to_sort_ref(Z3_get_domain(self.ctx_ref(), self.ast, i), self.ctx)
 
     def range(self):
         """Return the sort of the range of a function declaration.
@@ -914,11 +878,7 @@ class FuncDeclRef(AstRef):
         >>> f.range()
         Bool
         """
-        r = self._range
-        if r is None:
-            r = _to_sort_ref(Z3_get_range(self.ctx_ref(), self.ast), self.ctx)
-            self._range = r
-        return r
+        return _to_sort_ref(Z3_get_range(self.ctx_ref(), self.ast), self.ctx)
 
     def kind(self):
         """Return the internal kind of a function declaration.
@@ -989,17 +949,7 @@ class FuncDeclRef(AstRef):
             tmp = self.domain(i).cast(args[i])
             saved.append(tmp)
             _args[i] = tmp.as_ast()
-        res = Z3_mk_app(self.ctx_ref(), self.ast, num, _args)
-        cls = self._expr_cls
-        if cls is None:
-            if not self.ctx._has_type_vars and self.kind() in _SAFE_FAST_WRAP_KINDS:
-                cls = _sort_to_expr_cls(self.range()) or False
-            else:
-                cls = False
-            self._expr_cls = cls
-        if cls:
-            return cls(res, self.ctx, self._range)
-        return _to_expr_ref(res, self.ctx)
+        return _to_expr_ref(Z3_mk_app(self.ctx_ref(), self.ast, len(args), _args), self.ctx)
 
 
 def is_func_decl(a):
@@ -1035,7 +985,7 @@ def Function(name, *sig):
             _z3_assert(is_sort(sig[i]), "Z3 sort expected")
         dom[i] = sig[i].ast
     ctx = rng.ctx
-    return FuncDeclRef(Z3_mk_func_decl(ctx.ref(), to_symbol(name, ctx), arity, dom, rng.ast), ctx, tuple(sig[:arity]), rng, fast_wrap=(not ctx._has_type_vars))
+    return FuncDeclRef(Z3_mk_func_decl(ctx.ref(), to_symbol(name, ctx), arity, dom, rng.ast), ctx)
 
 
 def FreshFunction(*sig):
@@ -1054,7 +1004,7 @@ def FreshFunction(*sig):
             _z3_assert(is_sort(sig[i]), "Z3 sort expected")
         dom[i] = sig[i].ast
     ctx = rng.ctx
-    return FuncDeclRef(Z3_mk_fresh_func_decl(ctx.ref(), "f", arity, dom, rng.ast), ctx, tuple(sig[:arity]), rng, fast_wrap=(not ctx._has_type_vars))
+    return FuncDeclRef(Z3_mk_fresh_func_decl(ctx.ref(), "f", arity, dom, rng.ast), ctx)
 
 
 def _to_func_decl_ref(a, ctx):
@@ -1076,7 +1026,7 @@ def RecFunction(name, *sig):
             _z3_assert(is_sort(sig[i]), "Z3 sort expected")
         dom[i] = sig[i].ast
     ctx = rng.ctx
-    return FuncDeclRef(Z3_mk_rec_func_decl(ctx.ref(), to_symbol(name, ctx), arity, dom, rng.ast), ctx, tuple(sig[:arity]), rng, fast_wrap=(not ctx._has_type_vars))
+    return FuncDeclRef(Z3_mk_rec_func_decl(ctx.ref(), to_symbol(name, ctx), arity, dom, rng.ast), ctx)
 
 
 def RecAddDefinition(f, args, body):
@@ -1133,6 +1083,8 @@ class ExprRef(AstRef):
     def as_ast(self):
         return self.ast
 
+    def get_id(self):
+        return Z3_get_ast_id(self.ctx_ref(), self.as_ast())
 
     def sort(self):
         """Return the sort of expression `self`.
@@ -1324,45 +1276,6 @@ def deserialize(st):
         raise Z3Exception("dummy function 'F' expected")
     return fml.arg(0)
 
-
-_SORT_CLS_TO_EXPR_CLS = None
-
-def _init_sort_cls_map():
-    global _SORT_CLS_TO_EXPR_CLS
-    _SORT_CLS_TO_EXPR_CLS = {
-        BoolSortRef: BoolRef,
-        ArithSortRef: ArithRef,
-        ComplexSortRef: ComplexRef,
-        BitVecSortRef: BitVecRef,
-        ArraySortRef: ArrayRef,
-        FiniteSetSortRef: FiniteSetRef,
-        DatatypeSortRef: DatatypeRef,
-        FiniteDomainSortRef: FiniteDomainRef,
-        FPSortRef: FPRef,
-        FPRMSortRef: FPRMRef,
-        SeqSortRef: SeqRef,
-        CharSortRef: CharRef,
-        ReSortRef: ReRef,
-        FiniteFieldSortRef: FiniteFieldRef,
-        SortRef: ExprRef,
-    }
-
-def _sort_to_expr_cls(s):
-    m = _SORT_CLS_TO_EXPR_CLS
-    if m is None:
-        _init_sort_cls_map()
-        m = _SORT_CLS_TO_EXPR_CLS
-    return m.get(type(s))
-
-_SAFE_FAST_WRAP_KINDS = frozenset((
-    Z3_OP_UNINTERPRETED,
-    Z3_OP_DT_CONSTRUCTOR,
-    Z3_OP_DT_RECOGNISER,
-    Z3_OP_DT_IS,
-    Z3_OP_DT_ACCESSOR,
-    Z3_OP_RECURSIVE,
-))
-
 def _to_expr_ref(a, ctx):
     if isinstance(a, Pattern):
         return PatternRef(a, ctx)
@@ -1380,7 +1293,7 @@ def _to_expr_ref(a, ctx):
     if sk is None:
         sk = sort_ref.kind()
     if sk == Z3_BOOL_SORT:
-        return BoolRef(a, ctx, sort_ref)
+        return BoolRef(a, ctx)
     if sk == Z3_INT_SORT:
         if k == Z3_NUMERAL_AST:
             return IntNumRef(a, ctx, sort_ref)
@@ -1711,11 +1624,7 @@ def Const(name, sort):
     if z3_debug():
         _z3_assert(isinstance(sort, SortRef), "Z3 sort expected")
     ctx = sort.ctx
-    ast = Z3_mk_const(ctx.ref(), to_symbol(name, ctx), sort.ast)
-    cls = _sort_to_expr_cls(sort)
-    if cls is not None and not ctx._has_type_vars:
-        return cls(ast, ctx, sort)
-    return _to_expr_ref(ast, ctx)
+    return _to_expr_ref(Z3_mk_const(ctx.ref(), to_symbol(name, ctx), sort.ast), ctx)
 
 
 def Consts(names, sort):
@@ -1738,11 +1647,7 @@ def FreshConst(sort, prefix="c"):
     if z3_debug():
         _z3_assert(is_sort(sort), f"Z3 sort expected, got {type(sort)}")
     ctx = _get_ctx(sort.ctx)
-    ast = Z3_mk_fresh_const(ctx.ref(), prefix, sort.ast)
-    cls = _sort_to_expr_cls(sort)
-    if cls is not None and not ctx._has_type_vars:
-        return cls(ast, ctx, sort)
-    return _to_expr_ref(ast, ctx)
+    return _to_expr_ref(Z3_mk_fresh_const(ctx.ref(), prefix, sort.ast), ctx)
 
 
 def Var(idx : int, s : SortRef) -> ExprRef:
@@ -1757,11 +1662,7 @@ def Var(idx : int, s : SortRef) -> ExprRef:
     """
     if z3_debug():
         _z3_assert(is_sort(s), "Z3 sort expected")
-    ast = Z3_mk_bound(s.ctx_ref(), idx, s.ast)
-    cls = _sort_to_expr_cls(s)
-    if cls is not None and not s.ctx._has_type_vars:
-        return cls(ast, s.ctx, s)
-    return _to_expr_ref(ast, s.ctx)
+    return _to_expr_ref(Z3_mk_bound(s.ctx_ref(), idx, s.ast), s.ctx)
 
 
 def RealVar(idx: int, ctx=None) -> ExprRef:
@@ -2246,6 +2147,8 @@ class PatternRef(ExprRef):
         # Z3_pattern_to_ast is only a pointer cast, so do it here instead of calling into Z3.
         return Ast.from_buffer_copy(self.ast)
 
+    def get_id(self):
+        return Z3_get_ast_id(self.ctx_ref(), self.as_ast())
 
 
 def is_pattern(a):
@@ -2309,6 +2212,8 @@ class QuantifierRef(BoolRef):
     def as_ast(self):
         return self.ast
 
+    def get_id(self):
+        return Z3_get_ast_id(self.ctx_ref(), self.as_ast())
 
     def sort(self):
         """Return the Boolean sort or sort of Lambda."""
@@ -5085,9 +4990,6 @@ def BVMulNoUnderflow(a, b):
 
 class ArraySortRef(SortRef):
     """Array sorts."""
-    _domain = None
-    _domains_n = None
-    _range = None
 
     def domain(self):
         """Return the domain of the array sort `self`.
@@ -5096,25 +4998,13 @@ class ArraySortRef(SortRef):
         >>> A.domain()
         Int
         """
-        d = self._domain
-        if d is None:
-            d = _to_sort_ref(Z3_get_array_sort_domain(self.ctx_ref(), self.ast), self.ctx)
-            self._domain = d
-        return d
+        return _to_sort_ref(Z3_get_array_sort_domain(self.ctx_ref(), self.ast), self.ctx)
 
     def domain_n(self, i):
         """Return the domain of the array sort `self`.
         """
-        dn = self._domains_n
-        if dn is None:
-            dn = {}
-            self._domains_n = dn
-        d = dn.get(i)
-        if d is None:
-            d = _to_sort_ref(Z3_get_array_sort_domain_n(self.ctx_ref(), self.ast, i), self.ctx)
-            dn[i] = d
-        return d
-
+        return _to_sort_ref(Z3_get_array_sort_domain_n(self.ctx_ref(), self.ast, i), self.ctx)
+    
     def range(self):
         """Return the range of the array sort `self`.
 
@@ -5122,11 +5012,7 @@ class ArraySortRef(SortRef):
         >>> A.range()
         Bool
         """
-        r = self._range
-        if r is None:
-            r = _to_sort_ref(Z3_get_array_sort_range(self.ctx_ref(), self.ast), self.ctx)
-            self._range = r
-        return r
+        return _to_sort_ref(Z3_get_array_sort_range(self.ctx_ref(), self.ast), self.ctx)
 
 
 class ArrayRef(ExprRef):
@@ -6168,7 +6054,6 @@ def CreatePolymorphicDatatype(d, type_params):
                 refs[k] = 0
         cs[j] = Z3_mk_constructor(ctx.ref(), cname, rname, num_fs, fnames, sorts, refs)
         to_delete.append(ScopedConstructor(cs[j], ctx))
-    ctx._has_type_vars = True
     out = Z3_mk_polymorphic_datatype(ctx.ref(), name, num_params, params_arr, num_cs, cs)
     dref = DatatypeSortRef(out, ctx)
     dref._kind = Z3_DATATYPE_SORT
