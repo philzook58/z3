@@ -53,6 +53,7 @@ import sys
 import io
 import math
 import copy
+import weakref
 if sys.version_info.major >= 3:
     from typing import Iterable, Iterator
 
@@ -218,8 +219,18 @@ class Context:
         self.eh = Z3_set_error_handler(self.ctx, z3_error_handler)
         Z3_set_ast_print_mode(self.ctx, Z3_PRINT_SMTLIB2_COMPLIANT)
         Z3_del_config(conf)
+        self._sort_cache = weakref.WeakValueDictionary()
+        self._bool_sort = None
+        self._int_sort = None
+        self._real_sort = None
 
     def __del__(self):
+        self._bool_sort = None
+        self._int_sort = None
+        self._real_sort = None
+        if getattr(self, "_sort_cache", None) is not None:
+            self._sort_cache.clear()
+            self._sort_cache = None
         if Z3_del_context is not None and self.owner:
             Z3_del_context(self.ctx)
         self.ctx = None
@@ -441,6 +452,8 @@ class AstRef(Z3PPObject):
         >>> n1.eq(n2)
         True
         """
+        if self is other:
+            return True
         if z3_debug():
             _z3_assert(is_ast(other), "Z3 AST expected")
         return Z3_is_eq_ast(self.ctx_ref(), self.as_ast(), other.as_ast())
@@ -597,6 +610,9 @@ class SortRef(AstRef):
     def get_id(self):
         return Z3_get_ast_id(self.ctx_ref(), self.as_ast())
 
+    _kind = None
+    _is_fset = False
+
     def kind(self):
         """Return the Z3 internal kind of a sort.
         This method can be used to test if `self` is one of the Z3 builtin sorts.
@@ -612,7 +628,11 @@ class SortRef(AstRef):
         >>> A.kind() == Z3_INT_SORT
         False
         """
-        return _sort_kind(self.ctx, self.ast)
+        k = self._kind
+        if k is None:
+            k = _sort_kind(self.ctx, self.ast)
+            self._kind = k
+        return k
 
     def subsort(self, other):
         """Return `True` if `self` is a subsort of `other`.
@@ -656,6 +676,8 @@ class SortRef(AstRef):
         >>> p.sort() == IntSort()
         False
         """
+        if self is other:
+            return True
         if other is None:
             return False
         return Z3_is_eq_sort(self.ctx_ref(), self.ast, other.ast)
@@ -669,6 +691,8 @@ class SortRef(AstRef):
         >>> p.sort() != IntSort()
         True
         """
+        if self is other:
+            return False
         return not Z3_is_eq_sort(self.ctx_ref(), self.ast, other.ast)
 
     def __gt__(self, other):
@@ -696,38 +720,47 @@ def is_sort(s : Any) -> bool:
 def _to_sort_ref(s, ctx):
     if z3_debug():
         _z3_assert(isinstance(s, Sort), "Z3 Sort expected")
-    if Z3_is_finite_set_sort(ctx.ref(), s):
-        return FiniteSetSortRef(s, ctx)
+    ptr = s.value
+    cached = ctx._sort_cache.get(ptr)
+    if cached is not None:
+        return cached
     k = _sort_kind(ctx, s)
-    if k == Z3_BOOL_SORT:
-        return BoolSortRef(s, ctx)
+    if k == Z3_UNKNOWN_SORT and Z3_is_finite_set_sort(ctx.ref(), s):
+        res = FiniteSetSortRef(s, ctx)
+        res._is_fset = True
+    elif k == Z3_BOOL_SORT:
+        res = BoolSortRef(s, ctx)
     elif k == Z3_INT_SORT or k == Z3_REAL_SORT:
-        return ArithSortRef(s, ctx)
+        res = ArithSortRef(s, ctx)
     elif k == Z3_COMPLEX_SORT:
-        return ComplexSortRef(s, ctx)
+        res = ComplexSortRef(s, ctx)
     elif k == Z3_BV_SORT:
-        return BitVecSortRef(s, ctx)
+        res = BitVecSortRef(s, ctx)
     elif k == Z3_ARRAY_SORT:
-        return ArraySortRef(s, ctx)
+        res = ArraySortRef(s, ctx)
     elif k == Z3_DATATYPE_SORT:
-        return DatatypeSortRef(s, ctx)
+        res = DatatypeSortRef(s, ctx)
     elif k == Z3_FINITE_FIELD_SORT:
-        return FiniteFieldSortRef(s, ctx)
+        res = FiniteFieldSortRef(s, ctx)
     elif k == Z3_FINITE_DOMAIN_SORT:
-        return FiniteDomainSortRef(s, ctx)
+        res = FiniteDomainSortRef(s, ctx)
     elif k == Z3_FLOATING_POINT_SORT:
-        return FPSortRef(s, ctx)
+        res = FPSortRef(s, ctx)
     elif k == Z3_ROUNDING_MODE_SORT:
-        return FPRMSortRef(s, ctx)
+        res = FPRMSortRef(s, ctx)
     elif k == Z3_RE_SORT:
-        return ReSortRef(s, ctx)
+        res = ReSortRef(s, ctx)
     elif k == Z3_SEQ_SORT:
-        return SeqSortRef(s, ctx)
+        res = SeqSortRef(s, ctx)
     elif k == Z3_CHAR_SORT:
-        return CharSortRef(s, ctx)
+        res = CharSortRef(s, ctx)
     elif k == Z3_TYPE_VAR:
-        return TypeVarRef(s, ctx)
-    return SortRef(s, ctx)
+        res = TypeVarRef(s, ctx)
+    else:
+        res = SortRef(s, ctx)
+    res._kind = k
+    ctx._sort_cache[ptr] = res
+    return res
 
 
 def _sort(ctx : Context, a : Any) -> SortRef:
@@ -750,7 +783,14 @@ def DeclareSort(name, ctx= None) -> SortRef:
     a == b
     """
     ctx = _get_ctx(ctx)
-    return SortRef(Z3_mk_uninterpreted_sort(ctx.ref(), to_symbol(name, ctx)), ctx)
+    s = Z3_mk_uninterpreted_sort(ctx.ref(), to_symbol(name, ctx))
+    cached = ctx._sort_cache.get(s.value)
+    if cached is not None:
+        return cached
+    res = SortRef(s, ctx)
+    res._kind = Z3_UNINTERPRETED_SORT
+    ctx._sort_cache[s.value] = res
+    return res
 
 class TypeVarRef(SortRef):
     """Type variable reference"""
@@ -1033,6 +1073,12 @@ class ExprRef(AstRef):
     For quantifier free problems, all expressions are
     function applications.
     """
+    _sort = None
+
+    def __init__(self, ast, ctx=None, sort=None):
+        AstRef.__init__(self, ast, ctx)
+        if sort is not None:
+            self._sort = sort
 
     def as_ast(self):
         return self.ast
@@ -1050,7 +1096,11 @@ class ExprRef(AstRef):
         >>> (x + y).sort()
         Real
         """
-        return _sort(self.ctx, self.as_ast())
+        s = self._sort
+        if s is None:
+            s = _sort(self.ctx, self.as_ast())
+            self._sort = s
+        return s
 
     def sort_kind(self):
         """Shorthand for `self.sort().kind()`.
@@ -1233,55 +1283,59 @@ def _to_expr_ref(a, ctx):
     k = Z3_get_ast_kind(ctx_ref, a)
     if k == Z3_QUANTIFIER_AST:
         return QuantifierRef(a, ctx)
-    # Check for finite set sort before checking sort kind
     s = Z3_get_sort(ctx_ref, a)
-    if Z3_is_finite_set_sort(ctx_ref, s):
-        return FiniteSetRef(a, ctx)
-    sk = Z3_get_sort_kind(ctx_ref, s)
+    sort_ref = ctx._sort_cache.get(s.value)
+    if sort_ref is None:
+        sort_ref = _to_sort_ref(s, ctx)
+    if sort_ref._is_fset:
+        return FiniteSetRef(a, ctx, sort_ref)
+    sk = sort_ref._kind
+    if sk is None:
+        sk = sort_ref.kind()
     if sk == Z3_BOOL_SORT:
         return BoolRef(a, ctx)
     if sk == Z3_INT_SORT:
         if k == Z3_NUMERAL_AST:
-            return IntNumRef(a, ctx)
-        return ArithRef(a, ctx)
+            return IntNumRef(a, ctx, sort_ref)
+        return ArithRef(a, ctx, sort_ref)
     if sk == Z3_REAL_SORT:
         if k == Z3_NUMERAL_AST:
-            return RatNumRef(a, ctx)
+            return RatNumRef(a, ctx, sort_ref)
         if _is_algebraic(ctx, a):
-            return AlgebraicNumRef(a, ctx)
-        return ArithRef(a, ctx)
+            return AlgebraicNumRef(a, ctx, sort_ref)
+        return ArithRef(a, ctx, sort_ref)
     if sk == Z3_COMPLEX_SORT:
-        return ComplexRef(a, ctx)
+        return ComplexRef(a, ctx, sort_ref)
     if sk == Z3_BV_SORT:
         if k == Z3_NUMERAL_AST:
-            return BitVecNumRef(a, ctx)
+            return BitVecNumRef(a, ctx, sort_ref)
         else:
-            return BitVecRef(a, ctx)
+            return BitVecRef(a, ctx, sort_ref)
     if sk == Z3_ARRAY_SORT:
-        return ArrayRef(a, ctx)
+        return ArrayRef(a, ctx, sort_ref)
     if sk == Z3_DATATYPE_SORT:
-        return DatatypeRef(a, ctx)
+        return DatatypeRef(a, ctx, sort_ref)
     if sk == Z3_FLOATING_POINT_SORT:
         if k == Z3_APP_AST and _is_numeral(ctx, a):
-            return FPNumRef(a, ctx)
+            return FPNumRef(a, ctx, sort_ref)
         else:
-            return FPRef(a, ctx)
+            return FPRef(a, ctx, sort_ref)
     if sk == Z3_FINITE_FIELD_SORT:
-        return FiniteFieldRef(a, ctx)
+        return FiniteFieldRef(a, ctx, sort_ref)
     if sk == Z3_FINITE_DOMAIN_SORT:
         if k == Z3_NUMERAL_AST:
-            return FiniteDomainNumRef(a, ctx)
+            return FiniteDomainNumRef(a, ctx, sort_ref)
         else:
-            return FiniteDomainRef(a, ctx)
+            return FiniteDomainRef(a, ctx, sort_ref)
     if sk == Z3_ROUNDING_MODE_SORT:
-        return FPRMRef(a, ctx)
+        return FPRMRef(a, ctx, sort_ref)
     if sk == Z3_SEQ_SORT:
-        return SeqRef(a, ctx)
+        return SeqRef(a, ctx, sort_ref)
     if sk == Z3_CHAR_SORT:
-        return CharRef(a, ctx)
+        return CharRef(a, ctx, sort_ref)
     if sk == Z3_RE_SORT:
-        return ReRef(a, ctx)
-    return ExprRef(a, ctx)
+        return ReRef(a, ctx, sort_ref)
+    return ExprRef(a, ctx, sort_ref)
 
 
 def _coerce_expr_merge(s, a):
@@ -1303,16 +1357,13 @@ def _coerce_expr_merge(s, a):
         return s
 
 def _check_same_sort(a, b, ctx=None):
-    if not isinstance(a, ExprRef):
+    if not isinstance(a, ExprRef) or not isinstance(b, ExprRef):
         return False
-    if not isinstance(b, ExprRef):
+    if a.ctx is not b.ctx:
         return False
-    if ctx is None:
-        ctx = a.ctx
-
-    a_sort = Z3_get_sort(ctx.ctx, a.ast)
-    b_sort = Z3_get_sort(ctx.ctx, b.ast)
-    return Z3_is_eq_sort(ctx.ctx, a_sort, b_sort)
+    sa = a.sort()
+    sb = b.sort()
+    return sa is sb or sa.eq(sb)
 
 
 def _coerce_exprs(a, b, ctx=None):
@@ -1682,7 +1733,7 @@ class BoolRef(ExprRef):
     """All Boolean expressions are instances of this class."""
 
     def sort(self):
-        return BoolSortRef(Z3_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+        return BoolSort(self.ctx)
 
     def __add__(self, other):
         if isinstance(other, BoolRef):
@@ -1863,7 +1914,16 @@ def BoolSort(ctx=None):
     True
     """
     ctx = _get_ctx(ctx)
-    return BoolSortRef(Z3_mk_bool_sort(ctx.ref()), ctx)
+    s = ctx._bool_sort
+    if s is None:
+        raw = Z3_mk_bool_sort(ctx.ref())
+        s = ctx._sort_cache.get(raw.value)
+        if s is None:
+            s = BoolSortRef(raw, ctx)
+            s._kind = Z3_BOOL_SORT
+            ctx._sort_cache[raw.value] = s
+        ctx._bool_sort = s
+    return s
 
 
 def BoolVal(val, ctx=None):
@@ -2157,9 +2217,14 @@ class QuantifierRef(BoolRef):
 
     def sort(self):
         """Return the Boolean sort or sort of Lambda."""
-        if self.is_lambda():
-            return _sort(self.ctx, self.as_ast())
-        return BoolSort(self.ctx)
+        s = self._sort
+        if s is None:
+            if self.is_lambda():
+                s = _sort(self.ctx, self.as_ast())
+            else:
+                s = BoolSort(self.ctx)
+            self._sort = s
+        return s
 
     def is_forall(self):
         """Return `True` if `self` is a universal quantifier.
@@ -2559,7 +2624,15 @@ class ArithRef(ExprRef):
         >>> (Real('x') + 1).sort()
         Real
         """
-        return ArithSortRef(Z3_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+        s = self._sort
+        if s is None:
+            raw = Z3_get_sort(self.ctx_ref(), self.as_ast())
+            s = self.ctx._sort_cache.get(raw.value)
+            if s is None:
+                s = ArithSortRef(raw, self.ctx)
+                self.ctx._sort_cache[raw.value] = s
+            self._sort = s
+        return s
 
     def is_int(self):
         """Return `True` if `self` is an integer expression.
@@ -3337,7 +3410,15 @@ class ComplexRef(ArithRef):
     """
 
     def sort(self):
-        return ComplexSortRef(Z3_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+        s = self._sort
+        if s is None:
+            raw = Z3_get_sort(self.ctx_ref(), self.as_ast())
+            s = self.ctx._sort_cache.get(raw.value)
+            if s is None:
+                s = ComplexSortRef(raw, self.ctx)
+                self.ctx._sort_cache[raw.value] = s
+            self._sort = s
+        return s
 
     def real_part(self):
         return RealPart(self)
@@ -3438,7 +3519,16 @@ def IntSort(ctx=None):
     False
     """
     ctx = _get_ctx(ctx)
-    return ArithSortRef(Z3_mk_int_sort(ctx.ref()), ctx)
+    s = ctx._int_sort
+    if s is None:
+        raw = Z3_mk_int_sort(ctx.ref())
+        s = ctx._sort_cache.get(raw.value)
+        if s is None:
+            s = ArithSortRef(raw, ctx)
+            s._kind = Z3_INT_SORT
+            ctx._sort_cache[raw.value] = s
+        ctx._int_sort = s
+    return s
 
 
 def RealSort(ctx=None):
@@ -3455,7 +3545,16 @@ def RealSort(ctx=None):
     True
     """
     ctx = _get_ctx(ctx)
-    return ArithSortRef(Z3_mk_real_sort(ctx.ref()), ctx)
+    s = ctx._real_sort
+    if s is None:
+        raw = Z3_mk_real_sort(ctx.ref())
+        s = ctx._sort_cache.get(raw.value)
+        if s is None:
+            s = ArithSortRef(raw, ctx)
+            s._kind = Z3_REAL_SORT
+            ctx._sort_cache[raw.value] = s
+        ctx._real_sort = s
+    return s
 
 
 def _to_int_str(val):
@@ -3479,7 +3578,8 @@ def IntVal(val, ctx=None):
     100
     """
     ctx = _get_ctx(ctx)
-    return IntNumRef(Z3_mk_numeral(ctx.ref(), _to_int_str(val), Z3_mk_int_sort(ctx.ref())), ctx)
+    s = IntSort(ctx)
+    return IntNumRef(Z3_mk_numeral(ctx.ref(), _to_int_str(val), s.ast), ctx, s)
 
 
 def RealVal(val, ctx=None):
@@ -3498,7 +3598,8 @@ def RealVal(val, ctx=None):
     3/2
     """
     ctx = _get_ctx(ctx)
-    return RatNumRef(Z3_mk_numeral(ctx.ref(), str(val), Z3_mk_real_sort(ctx.ref())), ctx)
+    s = RealSort(ctx)
+    return RatNumRef(Z3_mk_numeral(ctx.ref(), str(val), s.ast), ctx, s)
 
 
 def RatVal(a, b, ctx=None):
@@ -3544,7 +3645,8 @@ def Int(name, ctx=None):
     True
     """
     ctx = _get_ctx(ctx)
-    return ArithRef(Z3_mk_const(ctx.ref(), to_symbol(name, ctx), IntSort(ctx).ast), ctx)
+    s = IntSort(ctx)
+    return ArithRef(Z3_mk_const(ctx.ref(), to_symbol(name, ctx), s.ast), ctx, s)
 
 
 def Ints(names, ctx=None):
@@ -3584,7 +3686,8 @@ def FreshInt(prefix="x", ctx=None):
     Int
     """
     ctx = _get_ctx(ctx)
-    return ArithRef(Z3_mk_fresh_const(ctx.ref(), prefix, IntSort(ctx).ast), ctx)
+    s = IntSort(ctx)
+    return ArithRef(Z3_mk_fresh_const(ctx.ref(), prefix, s.ast), ctx, s)
 
 
 def Real(name, ctx=None):
@@ -3597,7 +3700,8 @@ def Real(name, ctx=None):
     True
     """
     ctx = _get_ctx(ctx)
-    return ArithRef(Z3_mk_const(ctx.ref(), to_symbol(name, ctx), RealSort(ctx).ast), ctx)
+    s = RealSort(ctx)
+    return ArithRef(Z3_mk_const(ctx.ref(), to_symbol(name, ctx), s.ast), ctx, s)
 
 
 def Reals(names, ctx=None):
@@ -3787,7 +3891,15 @@ class BitVecRef(ExprRef):
         >>> x.sort() == BitVecSort(32)
         True
         """
-        return BitVecSortRef(Z3_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+        s = self._sort
+        if s is None:
+            raw = Z3_get_sort(self.ctx_ref(), self.as_ast())
+            s = self.ctx._sort_cache.get(raw.value)
+            if s is None:
+                s = BitVecSortRef(raw, self.ctx)
+                self.ctx._sort_cache[raw.value] = s
+            self._sort = s
+        return s
 
     def size(self):
         """Return the number of bits of the bit-vector expression `self`.
@@ -4913,7 +5025,15 @@ class ArrayRef(ExprRef):
         >>> a.sort()
         Array(Int, Bool)
         """
-        return ArraySortRef(Z3_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+        s = self._sort
+        if s is None:
+            raw = Z3_get_sort(self.ctx_ref(), self.as_ast())
+            s = self.ctx._sort_cache.get(raw.value)
+            if s is None:
+                s = ArraySortRef(raw, self.ctx)
+                self.ctx._sort_cache[raw.value] = s
+            self._sort = s
+        return s
 
     def domain(self):
         """Shorthand for `self.sort().domain()`.
@@ -5491,7 +5611,15 @@ class FiniteSetRef(ExprRef):
     """Finite set expression."""
 
     def sort(self):
-        return FiniteSetSortRef(Z3_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+        s = self._sort
+        if s is None:
+            raw = Z3_get_sort(self.ctx_ref(), self.as_ast())
+            s = self.ctx._sort_cache.get(raw.value)
+            if s is None:
+                s = FiniteSetSortRef(raw, self.ctx)
+                self.ctx._sort_cache[raw.value] = s
+            self._sort = s
+        return s
 
     def __or__(self, other):
         """Return the union of self and other."""
@@ -5855,6 +5983,8 @@ def CreateDatatypes(*ds):
     # Create a field for every constructor, recognizer and accessor
     for i in range(num):
         dref = DatatypeSortRef(out[i], ctx)
+        dref._kind = Z3_DATATYPE_SORT
+        ctx._sort_cache[out[i].value] = dref
         num_cs = dref.num_constructors()
         for j in range(num_cs):
             cref = dref.constructor(j)
@@ -5926,6 +6056,8 @@ def CreatePolymorphicDatatype(d, type_params):
         to_delete.append(ScopedConstructor(cs[j], ctx))
     out = Z3_mk_polymorphic_datatype(ctx.ref(), name, num_params, params_arr, num_cs, cs)
     dref = DatatypeSortRef(out, ctx)
+    dref._kind = Z3_DATATYPE_SORT
+    ctx._sort_cache[out.value] = dref
     num_cs_actual = dref.num_constructors()
     for j in range(num_cs_actual):
         cref = dref.constructor(j)
@@ -6044,7 +6176,15 @@ class DatatypeRef(ExprRef):
 
     def sort(self):
         """Return the datatype sort of the datatype expression `self`."""
-        return DatatypeSortRef(Z3_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+        s = self._sort
+        if s is None:
+            raw = Z3_get_sort(self.ctx_ref(), self.as_ast())
+            s = self.ctx._sort_cache.get(raw.value)
+            if s is None:
+                s = DatatypeSortRef(raw, self.ctx)
+                self.ctx._sort_cache[raw.value] = s
+            self._sort = s
+        return s
 
     def update_field(self, field_accessor, new_value):
         """Return a new datatype expression with the specified field updated.
@@ -6141,6 +6281,8 @@ def EnumSort(name, values, ctx=None):
     _testers = (FuncDecl * num)()
     name = to_symbol(name, ctx)
     S = DatatypeSortRef(Z3_mk_enumeration_sort(ctx.ref(), name, num, _val_names, _values, _testers), ctx)
+    S._kind = Z3_DATATYPE_SORT
+    ctx._sort_cache[S.ast.value] = S
     V = []
     for i in range(num):
         V.append(FuncDeclRef(_values[i], ctx))
@@ -8599,7 +8741,15 @@ class FiniteDomainRef(ExprRef):
 
     def sort(self):
         """Return the sort of the finite-domain expression `self`."""
-        return FiniteDomainSortRef(Z3_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+        s = self._sort
+        if s is None:
+            raw = Z3_get_sort(self.ctx_ref(), self.as_ast())
+            s = self.ctx._sort_cache.get(raw.value)
+            if s is None:
+                s = FiniteDomainSortRef(raw, self.ctx)
+                self.ctx._sort_cache[raw.value] = s
+            self._sort = s
+        return s
 
     def as_string(self):
         """Return a Z3 floating point expression as a Python string."""
@@ -10621,7 +10771,15 @@ class FPRef(ExprRef):
         >>> x.sort() == FPSort(8, 24)
         True
         """
-        return FPSortRef(Z3_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+        s = self._sort
+        if s is None:
+            raw = Z3_get_sort(self.ctx_ref(), self.as_ast())
+            s = self.ctx._sort_cache.get(raw.value)
+            if s is None:
+                s = FPSortRef(raw, self.ctx)
+                self.ctx._sort_cache[raw.value] = s
+            self._sort = s
+        return s
 
     def ebits(self):
         """Retrieves the number of bits reserved for the exponent in the FloatingPoint expression `self`.
@@ -11949,7 +12107,15 @@ class SeqRef(ExprRef):
     """Sequence expression."""
 
     def sort(self):
-        return SeqSortRef(Z3_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+        s = self._sort
+        if s is None:
+            raw = Z3_get_sort(self.ctx_ref(), self.as_ast())
+            s = self.ctx._sort_cache.get(raw.value)
+            if s is None:
+                s = SeqSortRef(raw, self.ctx)
+                self.ctx._sort_cache[raw.value] = s
+            self._sort = s
+        return s
 
     def __add__(self, other):
         return Concat(self, other)
@@ -12964,7 +13130,15 @@ class FiniteFieldSortRef(SortRef):
 
 class FiniteFieldRef(ExprRef):
     def sort(self):
-        return FiniteFieldSortRef(Z3_get_sort(self.ctx_ref(), self.as_ast()), self.ctx)
+        s = self._sort
+        if s is None:
+            raw = Z3_get_sort(self.ctx_ref(), self.as_ast())
+            s = self.ctx._sort_cache.get(raw.value)
+            if s is None:
+                s = FiniteFieldSortRef(raw, self.ctx)
+                self.ctx._sort_cache[raw.value] = s
+            self._sort = s
+        return s
 
     def as_long(self):
         if not Z3_is_numeral_ast(self.ctx_ref(), self.as_ast()):
