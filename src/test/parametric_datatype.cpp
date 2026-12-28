@@ -853,7 +853,124 @@ static void test_non_recursive_recognizer_phases() {
     }
 }
 
+/**
+ * A datatype can lead back to itself through a datatype that was declared before it.
+ */
+static void test_nested_datatype_cycles() {
+    std::cout << "test_nested_datatype_cycles\n";
+
+    auto eval = [](char const* decls) {
+        Z3_context ctx = Z3_mk_context(nullptr);
+        Z3_set_error_handler(ctx, [](Z3_context, Z3_error_code) {});
+        std::string r = Z3_eval_smtlib2_string(ctx, decls);
+        Z3_del_context(ctx);
+        return r;
+    };
+    auto refused = [&](char const* decls, char const* reason) {
+        std::string r = eval(decls);
+        if (r.find(reason) == std::string::npos)
+            std::cout << decls << "\n" << r << "\n";
+        ENSURE(r.find(reason) != std::string::npos);
+    };
+    auto accepted = [&](char const* decls) {
+        std::string r = eval(decls);
+        if (!r.empty())
+            std::cout << decls << "\n" << r << "\n";
+        ENSURE(r.empty());
+    };
+    char const* cov = "datatype is not co-variant";
+    char const* wf = "datatype is not well-founded";
+
+    refused("(declare-datatype Fn (par (A) ((fn (app (Array A Bool))))))"
+            "(declare-datatype V ((leaf) (node (k (Fn V)))))", cov);
+    refused("(declare-datatype Fn (par (A) ((fn (app (Array A Bool))))))"
+            "(declare-datatype Box (par (A) ((box (unbox (Seq (Fn A)))))))"
+            "(declare-datatype V ((leaf) (node (k (Box V)))))", cov);
+    refused("(declare-datatype Box (par (A) ((box (unbox A)))))"
+            "(declare-datatype V ((leaf) (node (k (Array (Box V) Int)))))", cov);
+    refused("(declare-datatype Pair (par (A B) ((pair (fst A) (snd B)))))"
+            "(declare-datatype V ((node (k (Pair V Int)))))", wf);
+
+    // Only the second parameter of Map is a problem
+    char const* map = "(declare-datatype Map (par (A B) ((map (vals (Array B A)) (size Int)))))";
+    accepted((std::string(map) + "(declare-datatype V ((leaf) (node (k (Map V Int)))))").c_str());
+    refused((std::string(map) + "(declare-datatype V ((leaf) (node (k (Map Int V)))))").c_str(), cov);
+
+    char const* list = "(declare-datatype Lst (par (A) ((nil) (cons (hd A) (tl (Lst A))))))";
+    accepted((std::string(list) + "(declare-datatype Tree ((node (kids (Lst Tree)))))").c_str());
+    accepted((std::string(list) + "(declare-datatype V ((leaf) (node (k (Array (Lst Int) (Lst V))))))").c_str());
+    // There are infinitely many instances of this one
+    accepted("(declare-datatype Nested (par (A) ((nil) (cons (hd A) (tl (Nested (Seq A)))))))"
+             "(declare-datatype V ((leaf) (node (k (Nested V)))))");
+}
+
+/**
+ * With the API, a datatype can be used before it is declared.
+ */
+static void test_datatype_forward_references() {
+    std::cout << "test_datatype_forward_references\n";
+
+    // Declare a datatype with a constructor without fields if leaf, and a constructor with a field s.
+    auto declare = [](Z3_context ctx, char const* name, bool leaf, Z3_sort s, unsigned num_params, Z3_sort* params) {
+        Z3_symbol n = Z3_mk_string_symbol(ctx, name);
+        std::string prefix(name);
+        auto sym = [&](char const* suffix) { return Z3_mk_string_symbol(ctx, (prefix + suffix).c_str()); };
+        Z3_symbol field = sym("_field");
+        unsigned ref = 0;
+        Z3_constructor cs[2] = {
+            Z3_mk_constructor(ctx, sym("_node"), sym("_is_node"), 1, &field, &s, &ref),
+            Z3_mk_constructor(ctx, sym("_leaf"), sym("_is_leaf"), 0, nullptr, nullptr, nullptr)
+        };
+        Z3_sort r = Z3_mk_polymorphic_datatype(ctx, n, num_params, params, leaf ? 2 : 1, cs);
+        Z3_error_code e = Z3_get_error_code(ctx);
+        Z3_del_constructor(ctx, cs[0]);
+        Z3_del_constructor(ctx, cs[1]);
+        return e == Z3_OK ? r : nullptr;
+    };
+    auto with_context = [](auto&& f) {
+        Z3_context ctx = Z3_mk_context(nullptr);
+        Z3_set_error_handler(ctx, [](Z3_context, Z3_error_code) {});
+        f(ctx, Z3_mk_datatype_sort(ctx, Z3_mk_string_symbol(ctx, "V"), 0, nullptr));
+        Z3_del_context(ctx);
+    };
+
+    // W = W_node(V), V = V_leaf | V_node(Array W V)
+    with_context([&](Z3_context ctx, Z3_sort V) {
+        Z3_sort W = declare(ctx, "W", false, V, 0, nullptr);
+        ENSURE(W);
+        ENSURE(!declare(ctx, "V", true, Z3_mk_array_sort(ctx, W, V), 0, nullptr));
+        // The refused definition is gone
+        ENSURE(Z3_get_datatype_sort_num_constructors(ctx, V) == 0);
+        ENSURE(Z3_get_error_code(ctx) != Z3_OK);
+        // W = W_node(V), V = V_node(W) has no values
+        ENSURE(!declare(ctx, "V", false, W, 0, nullptr));
+        // Asking for the constructors of V too early did not break it
+        ENSURE(declare(ctx, "V", true, W, 0, nullptr) == V);
+        ENSURE(Z3_get_datatype_sort_num_constructors(ctx, V) == 2);
+        ENSURE(Z3_get_datatype_sort_constructor(ctx, V, 1));
+    });
+
+    // W = W_leaf | W_node(Array V Int), V = V_leaf | V_node(W)
+    with_context([&](Z3_context ctx, Z3_sort V) {
+        Z3_sort W = declare(ctx, "W", true, Z3_mk_array_sort(ctx, V, Z3_mk_int_sort(ctx)), 0, nullptr);
+        ENSURE(W);
+        ENSURE(!declare(ctx, "V", true, W, 0, nullptr));
+    });
+
+    // V = V_leaf | V_node(P(V)), and then P(A) = P_leaf | P_node(field)
+    for (bool contravariant : { false, true })
+        with_context([&](Z3_context ctx, Z3_sort V) {
+            Z3_symbol P = Z3_mk_string_symbol(ctx, "P");
+            ENSURE(declare(ctx, "V", true, Z3_mk_datatype_sort(ctx, P, 1, &V), 0, nullptr));
+            Z3_sort A = Z3_mk_type_variable(ctx, Z3_mk_string_symbol(ctx, "A"));
+            Z3_sort field = contravariant ? Z3_mk_array_sort(ctx, A, Z3_mk_bool_sort(ctx)) : A;
+            ENSURE(contravariant == !declare(ctx, "P", true, field, 1, &A));
+        });
+}
+
 void tst_parametric_datatype() {
+    test_nested_datatype_cycles();
+    test_datatype_forward_references();
     test_failed_datatype_declarations();
     test_scoped_sort_alias_datatype();
     test_non_recursive_recognizer_phases();

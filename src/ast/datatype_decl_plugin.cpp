@@ -20,6 +20,7 @@ Revision History:
 #include<sstream>
 #include<format>
 #include "util/warning.h"
+#include <map>
 #include "ast/array_decl_plugin.h"
 #include "ast/seq_decl_plugin.h"
 #include "ast/finite_set_decl_plugin.h"
@@ -293,6 +294,8 @@ namespace datatype {
             }
             for (def* d : new_defs) 
                 m_defs.insert(d->name(), d);
+            for (symbol const& s : p->m_used_early)
+                m_used_early.insert(s);
             m_class_id = m_defs.size();
             u().compute_datatype_size_functions(names);
         }
@@ -527,6 +530,239 @@ namespace datatype {
         }
 
 
+        /**
+           \brief Check datatypes together with all datatypes that they lead to.
+
+           util::is_covariant and util::is_well_founded consider the fields of a block of new datatypes.
+           They do not look into a datatype outside of the block, but it can lead back to the block when
+           it was declared with a forward reference, or when it has a member of the block as a parameter:
+
+             (declare-datatype Fn (par (A) ((fn (app (Array A Bool))))))
+             (declare-datatype V ((leaf) (node (k (Fn V)))))
+
+           Definitions are considered with their formal parameters, and not once for every instance, because
+           there can be infinitely many instances.
+
+           A datatype that has no parameters and is not in names is not looked into. It cannot lead back to
+           the block, unless a member of the block was used early. All datatypes are in names then.
+        */
+        class nested_check {
+            typedef map<symbol, unsigned, symbol_hash_proc, symbol_eq_proc> symbol2id;
+            struct use { unsigned m_id; bool m_neg; };
+
+            ast_manager&            m;
+            plugin&                 p;
+            array_util              m_array;
+            symbol2id               m_ids;
+            ptr_vector<def const>   m_defs;
+            vector<bool_vector>     m_neg_params;  // definition -> is the parameter in the domain of an array
+            vector<svector<use>>    m_uses;        // definition -> definitions in its fields
+            svector<symbol>         m_undeclared;  // used, but not declared
+
+            // For well-foundedness: a definition, and the set of its parameters that have a value.
+            typedef std::pair<unsigned, uint64_t> instance;
+            svector<instance>       m_instances;
+            std::map<instance, unsigned> m_instance2id;
+            bool_vector             m_has_value;
+
+            static symbol name(sort* s) { return s->get_parameter(0).get_symbol(); }
+
+            bool is_datatype(sort* s) const { return s->is_sort_of(p.get_family_id(), DATATYPE_SORT); }
+
+            template<typename F>
+            void for_each_subsort(sort* s, F&& f) {
+                for (parameter const& q : s->parameters())
+                    if (q.is_ast() && is_sort(q.get_ast()))
+                        f(to_sort(q.get_ast()));
+            }
+
+            unsigned add(symbol const& n) {
+                unsigned id = m_defs.size();
+                if (m_ids.find(n, id))
+                    return id;
+                def const& d = p.get_def(n);
+                m_ids.insert(n, id);
+                m_defs.push_back(&d);
+                m_neg_params.push_back(bool_vector(d.params().size(), false));
+                m_uses.push_back(svector<use>());
+                return id;
+            }
+
+            // Add the definitions in s, which is in a field.
+            void collect(sort* s) {
+                if (is_datatype(s)) {
+                    if (!p.is_declared(s))
+                        m_undeclared.push_back(name(s));
+                    else if (s->get_num_parameters() > 1)
+                        add(name(s));
+                }
+                for_each_subsort(s, [&](sort* a) { collect(a); });
+            }
+
+            // Visit s, which is in a field of definition id. neg: s is in the domain of an array.
+            void visit(unsigned id, sort* s, bool neg, bool& changed) {
+                sort_ref_vector const& params = m_defs[id]->params();
+                for (unsigned i = 0; neg && i < params.size(); ++i)
+                    if (params.get(i) == s && !m_neg_params[id][i])
+                        m_neg_params[id][i] = changed = true;
+                if (m_array.is_array(s)) {
+                    for (unsigned i = 0; i < get_array_arity(s); ++i)
+                        visit(id, get_array_domain(s, i), true, changed);
+                    visit(id, get_array_range(s), neg, changed);
+                }
+                else if (unsigned d = 0; is_datatype(s) && m_ids.find(name(s), d)) {
+                    unsigned i = 0;
+                    m_uses[id].push_back({ d, neg });
+                    for_each_subsort(s, [&](sort* a) {
+                        bool neg_param = i < m_neg_params[d].size() && m_neg_params[d][i];
+                        ++i;
+                        visit(id, a, neg || neg_param, changed);
+                    });
+                }
+                else
+                    for_each_subsort(s, [&](sort* a) { visit(id, a, neg, changed); });
+            }
+
+            bool reaches(unsigned from, unsigned to) const {
+                bool_vector seen(m_defs.size(), false);
+                unsigned_vector todo;
+                todo.push_back(from);
+                seen[from] = true;
+                while (!todo.empty()) {
+                    unsigned id = todo.back();
+                    todo.pop_back();
+                    if (id == to)
+                        return true;
+                    for (use const& u : m_uses[id])
+                        if (!seen[u.m_id]) {
+                            seen[u.m_id] = true;
+                            todo.push_back(u.m_id);
+                        }
+                }
+                return false;
+            }
+
+            bool has_value(instance const& inst) {
+                auto [it, is_new] = m_instance2id.insert({ inst, m_instances.size() });
+                if (!is_new)
+                    return m_has_value[it->second];
+                m_instances.push_back(inst);
+                m_has_value.push_back(false);
+                return false;
+            }
+
+            // Does s have a value, according to what is known so far? s is in a field of inst.
+            bool has_value(instance const& inst, sort* s) {
+                sort_ref_vector const& params = m_defs[inst.first]->params();
+                for (unsigned i = 0; i < params.size() && i < 64; ++i)
+                    if (params.get(i) == s)
+                        return 0 != (inst.second & (1ull << i));
+                if (m_array.is_array(s))
+                    return has_value(inst, get_array_range(s));
+                unsigned d = 0;
+                if (!is_datatype(s) || !m_ids.find(name(s), d))
+                    return true;
+                uint64_t values = ~0ull;
+                unsigned i = 0;
+                for_each_subsort(s, [&](sort* a) {
+                    if (i < 64 && !has_value(inst, a))
+                        values &= ~(1ull << i);
+                    ++i;
+                });
+                return has_value(instance(d, values));
+            }
+
+            bool has_value(instance const& inst, constructor const& c) {
+                for (accessor const* a : c)
+                    if (!has_value(inst, a->range()))
+                        return false;
+                return true;
+            }
+
+        public:
+            nested_check(ast_manager& m, plugin& p, svector<symbol> const& names): m(m), p(p), m_array(m) {
+                for (symbol const& n : names)
+                    add(n);
+                for (unsigned i = 0; i < m_defs.size(); ++i)
+                    for (constructor const* c : *m_defs[i])
+                        for (accessor const* a : *c)
+                            collect(a->range());
+            }
+
+            svector<symbol> const& undeclared() const { return m_undeclared; }
+
+            bool is_covariant() {
+                bool changed = true;
+                while (changed) {
+                    changed = false;
+                    // Definitions are mostly added after the ones that use them
+                    for (unsigned id = m_defs.size(); id-- > 0; ) {
+                        m_uses[id].reset();
+                        for (constructor const* c : *m_defs[id])
+                            for (accessor const* a : *c)
+                                visit(id, a->range(), false, changed);
+                    }
+                }
+                for (unsigned id = 0; id < m_defs.size(); ++id)
+                    for (use const& u : m_uses[id])
+                        if (u.m_neg && reaches(u.m_id, id))
+                            return false;
+                return true;
+            }
+
+            bool is_well_founded(svector<symbol> const& names) {
+                for (symbol const& n : names)
+                    has_value(instance(m_ids[n], ~0ull));
+                // Find all instances first
+                for (unsigned i = 0; i < m_instances.size(); ++i)
+                    for (constructor const* c : *m_defs[m_instances[i].first])
+                        for (accessor const* a : *c)
+                            has_value(instance(m_instances[i]), a->range());
+                bool changed = true;
+                while (changed) {
+                    changed = false;
+                    for (unsigned i = m_instances.size(); i-- > 0; ) {
+                        if (m_has_value[i])
+                            continue;
+                        instance inst = m_instances[i];
+                        unsigned num_instances = m_instances.size();
+                        for (constructor const* c : *m_defs[inst.first])
+                            if (has_value(inst, *c)) {
+                                m_has_value[i] = changed = true;
+                                break;
+                            }
+                        // Parameters that have a value now give a new instance
+                        if (num_instances < m_instances.size())
+                            changed = true;
+                    }
+                }
+                for (symbol const& n : names)
+                    if (!has_value(instance(m_ids[n], ~0ull)))
+                        return false;
+                return true;
+            }
+        };
+
+        void plugin::check_nested() {
+            svector<symbol> names(m_def_block);
+            for (symbol const& s : m_def_block) {
+                if (!m_used_early.contains(s))
+                    continue;
+                // Older datatypes can lead to s. A cycle through a parameter of s need not lead back to s.
+                names.reset();
+                for (auto const& kv : m_defs)
+                    names.push_back(kv.m_key);
+                break;
+            }
+            nested_check check(*m_manager, *this, names);
+            if (!check.is_well_founded(names))
+                m_manager->raise_exception("datatype is not well-founded");
+            if (!check.is_covariant())
+                m_manager->raise_exception("datatype is not co-variant");
+            for (symbol const& s : check.undeclared())
+                m_used_early.insert(s);
+        }
+
         void plugin::end_def_block() {
             ast_manager& m = *m_manager;
 
@@ -546,6 +782,7 @@ namespace datatype {
                 m_manager->raise_exception("datatype is not well-founded");
             if (!u().is_covariant(sorts.size(), sorts.data())) 
                 m_manager->raise_exception("datatype is not co-variant");
+            check_nested();
  
             array_util autil(m);
             seq_util sutil(m);
@@ -632,7 +869,15 @@ namespace datatype {
                 m_defs.insert(datatypes[i]->name(), datatypes[i]);
                 m_def_block.push_back(datatypes[i]->name());
             }
-            end_def_block();            
+            try {
+                end_def_block();
+            }
+            catch (...) {
+                // A forward reference could otherwise still use a definition that was refused.
+                for (symbol const& s : m_def_block)
+                    remove(s);
+                throw;
+            }
             sort_ref_vector ps(*m_manager);
             for (symbol const& s : m_def_block) {                
                 new_sorts.push_back(m_defs[s]->instantiate(ps));
@@ -1135,12 +1380,12 @@ namespace datatype {
         ptr_vector<func_decl> * r = nullptr;
         if (plugin().m_datatype2constructors.find(ty, r))
             return r;
+        if (!is_declared(ty)) 
+            m.raise_exception("datatype constructors have not been created");
         r = alloc(ptr_vector<func_decl>);
         plugin().add_ast(ty);
         plugin().m_vectors.push_back(r);
         plugin().m_datatype2constructors.insert(ty, r);
-        if (!is_declared(ty)) 
-            m.raise_exception("datatype constructors have not been created");
         def const& d = get_def(ty);
         for (constructor const* c : d) {
             func_decl_ref f = c->instantiate(ty);
