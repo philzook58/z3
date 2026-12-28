@@ -960,7 +960,25 @@ namespace smt {
             if (assert_clause(clause))
                 return true;
         }
-        return false;
+        // Other theories ignore the literals that are not relevant, so these do not satisfy a clause.
+        bool marked = false;
+        for (auto const &ax : m_clauses.axioms) {
+            literal lit = null_literal;
+            for (auto e : ax->clause) {
+                if (ctx.find_assignment(e) != l_true)
+                    continue;
+                lit = ctx.get_literal(e);
+                if (lit == true_literal || ctx.is_relevant(lit)) {
+                    lit = null_literal;
+                    break;
+                }
+            }
+            if (lit != null_literal) {
+                ctx.mark_as_relevant(lit);
+                marked = true;
+            }
+        }
+        return marked;
     }
 
     /*

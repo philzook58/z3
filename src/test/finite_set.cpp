@@ -281,6 +281,22 @@ static void tst_finite_set_sort_size() {
 }
 
 // The merge of two sets and the memberships created after it must use the same class data.
+// a is in the range, but the bounds of the range were ignored because they were not relevant.
+static void tst_finite_set_range_bounds() {
+    char const* spec =
+        "(declare-const a Int)(declare-const u (FiniteSet Int))"
+        "(define-const s (FiniteSet Int) (set.intersect (set.singleton a) u))"
+        "(assert (<= a 13))"
+        "(assert (not (= (set.intersect s (set.range a 13)) s)))"
+        "(check-sat)";
+    for (unsigned seed = 0; seed < 3; ++seed) {
+        Z3_context ctx = Z3_mk_context(nullptr);
+        std::string opt = "(set-option :smt.random_seed " + std::to_string(seed) + ")";
+        ENSURE(std::string(Z3_eval_smtlib2_string(ctx, (opt + spec).c_str())) == "unsat\n");
+        Z3_del_context(ctx);
+    }
+}
+
 static void tst_finite_set_merged_members() {
     char const* cases[] = {
         "(assert (= (set.difference s (set.union u s)) (set.singleton z)))",
@@ -1011,6 +1027,7 @@ void tst_finite_set() {
     tst_finite_set_is_fully_interp();
     tst_finite_set_sort_size();
     tst_finite_set_merged_members();
+    tst_finite_set_range_bounds();
     tst_finite_set_size_domain_bound();
     tst_finite_set_size_members();
     tst_finite_set_size_three_members();
