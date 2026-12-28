@@ -260,6 +260,8 @@ namespace datatype {
             map<symbol, unsigned, symbol_hash_proc, symbol_eq_proc> m_axiom_bases;
             unsigned                 m_id_counter;
             svector<symbol>          m_def_block;
+            // datatypes that were used before they were declared
+            hashtable<symbol, symbol_hash_proc, symbol_eq_proc> m_used_early;
             unsigned                 m_class_id;
             mutable bool             m_has_nested_rec;
 
@@ -296,6 +298,7 @@ namespace datatype {
             void begin_def_block() { m_class_id++; m_def_block.reset(); }
 
             void end_def_block();
+            void check_nested();
 
             def* mk(symbol const& name, unsigned n, sort * const * params);
 
