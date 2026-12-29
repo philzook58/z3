@@ -990,9 +990,9 @@ namespace smt {
         func_decl_ref range_fn(u.mk_range_decl(), m);
         for (auto range : ctx.enodes_of(range_fn.get())) {
             SASSERT(u.is_range(range->get_expr()));
-            auto v = range->get_th_var(get_id());
+            auto v = find(range->get_th_var(get_id()));
             for (auto p : m_var_data[v]->m_parent_setops) {
-                auto w = p->get_th_var(get_id());
+                auto w = find(p->get_th_var(get_id()));
                 for (auto in : m_var_data[w]->m_parent_in) {
                     if (activate_range_local_axioms(in->get_arg(0)->get_expr(), range))
                         new_axiom = true;
@@ -1006,7 +1006,7 @@ namespace smt {
     bool theory_finite_set::activate_range_local_axioms(expr* elem, enode* range) {
         auto v = range->get_th_var(get_id());
         auto &range_local = m_var_data[v]->m_range_local;
-        auto &parent_in = m_var_data[v]->m_parent_in;
+        auto &parent_in = m_var_data[find(v)]->m_parent_in;
 
         // simplify elem to canonical form (e.g., (1+1) -> 2)
         expr_ref elem_simplified(elem, m);
