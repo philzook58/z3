@@ -512,6 +512,22 @@ static void tst_finite_set_size_element_eq() {
     }
 }
 
+static void tst_finite_set_size_wrong_sat() {
+    char const* cases[] = {
+        // the regions of {z} - t are enumerated before it is known that z is not in it
+        "(declare-fun u () (FiniteSet (_ BitVec 5)))(declare-fun x () (_ BitVec 5))(declare-fun t () (FiniteSet (_ BitVec 5)))(declare-fun z () (_ BitVec 5))(declare-fun y () (_ BitVec 5))"
+        "(assert (and (or (= x y) (not (= x z))) (= (set.size (set.difference (set.singleton z) t)) 1) (set.in z t) (set.in x u)))",
+        // the element outside of u leaves room for only 3 others
+        "(declare-datatypes ((T 0)) (((a) (b) (c) (d))))(declare-const u (FiniteSet T))(declare-const z T)"
+        "(assert (not (set.in z u)))(assert (> (set.size u) 3))"
+    };
+    for (char const* spec : cases) {
+        Z3_context ctx = Z3_mk_context(nullptr);
+        ENSURE(std::string(Z3_eval_smtlib2_string(ctx, (std::string(spec) + "(check-sat)").c_str())) == "unsat\n");
+        Z3_del_context(ctx);
+    }
+}
+
 static void tst_finite_set_size_relevancy() {
     char const* cases[] = {
         "(declare-const g Bool)(declare-const A (FiniteSet Bool))"
@@ -1069,6 +1085,7 @@ void tst_finite_set() {
     tst_finite_set_size_union_singletons();
     tst_finite_set_size_relevancy();
     tst_finite_set_size_element_eq();
+    tst_finite_set_size_wrong_sat();
     tst_finite_set_size_regressions();
     tst_finite_set_quantified_membership();
     tst_finite_set_lambda_filter();

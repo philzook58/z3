@@ -23,7 +23,7 @@ Abstract:
 namespace smt {
 
     theory_finite_set_size::theory_finite_set_size(theory_finite_set& th): 
-        m(th.m), ctx(th.ctx), th(th), u(m), bs(m), m_assumption(m), m_slacks(m), m_pinned(m) {}
+        m(th.m), ctx(th.ctx), th(th), u(m), bs(m), m_assumption(m), m_slacks(m), m_pinned(m), m_region_pinned(m) {}
 
     void theory_finite_set_size::add_set_size(func_decl* f) {
         if (!m_set_size_decls.contains(f)) {
@@ -32,24 +32,59 @@ namespace smt {
         }
     }
 
+    void theory_finite_set_size::reset_solver() {
+        m_solver = nullptr;
+        m_solver_ran = false;
+        n2b.reset();
+        m_assumptions.reset();
+        bs.reset();
+        m_slacks.reset();
+        m_slack_members.reset();
+        m_slack_elems.reset();
+        m_domain_slacks.reset();
+        m_pinned.reset();
+        m_unique_values.reset();
+    }
+
     void theory_finite_set_size::trail_solver_reset() {
         struct clear_solver : public trail {
             theory_finite_set_size &s;
         public:
             clear_solver(theory_finite_set_size &s) : s(s) {}
-            void undo() override {
-                s.m_solver = nullptr;
-                s.m_solver_ran = false;
-                s.n2b.reset();
-                s.m_assumptions.reset();
-                s.bs.reset();
-                s.m_slacks.reset();
-                s.m_slack_members.reset();
-                s.m_pinned.reset();
-                s.m_unique_values.reset();
-            }
+            void undo() override { s.reset_solver(); }
         };
         ctx.push_trail(clear_solver(*this));
+    }
+
+    /**
+     * The regions are enumerated for the memberships and equalities that are known at that time.
+     * Later ones, including those that follow from terms created by initialize_solver, can rule out regions.
+     */
+    bool theory_finite_set_size::has_new_facts() {
+        obj_hashtable<enode> ins;
+        svector<std::pair<theory_var, theory_var>> eqs;
+        for (auto const& [t, lit] : m_assumptions) {
+            if (std::holds_alternative<in>(lit))
+                ins.insert(std::get<in>(lit).n->get_cg());
+            else if (std::holds_alternative<eq>(lit))
+                eqs.push_back({ std::get<eq>(lit).x, std::get<eq>(lit).y });
+        }
+        for (auto const& p : th.m_eqs)
+            if (n2b.contains(th.get_enode(p.first)) && n2b.contains(th.get_enode(p.second)) && !eqs.contains(p))
+                return true;
+        for (auto const& [n, b] : n2b) {
+            expr* x = nullptr;
+            bool is_singleton = u.is_singleton(n->get_expr(), x);
+            for (auto p : enode::parents(n)) {
+                if (!u.is_in(p->get_expr()) || p->get_arg(1) != n || !ctx.is_relevant(p) || ctx.get_assignment(p) == l_undef)
+                    continue;
+                if (is_singleton && p->get_arg(0)->get_root() == n->get_arg(0)->get_root())
+                    continue; // x in {x}
+                if (!ins.contains(p->get_cg()))
+                    return true;
+            }
+        }
+        return false;
     }
 
     void theory_finite_set_size::initialize_solver() {
@@ -294,7 +329,11 @@ namespace smt {
                     add_expression(D2);
                 }
             }
-            for (auto p : enode::parents(n)) {
+            // creating {x} below can add parents to n
+            enode_vector parents;
+            for (auto p : enode::parents(n))
+                parents.push_back(p);
+            for (auto p : parents) {
                 if (!u.is_in(p->get_expr()))
                     continue;
                 if (!ctx.is_relevant(p))
@@ -309,6 +348,23 @@ namespace smt {
             n->unset_mark();
     }
     
+
+    /**
+     * The number of elements in a region: in some of the sets with a size and outside of the others.
+     * The same region gets the same constant in every run, so that lemmas about it stay useful.
+     * The key is only a name for the region, it is not asserted.
+     */
+    expr* theory_finite_set_size::mk_slack(expr_ref_vector const& region) {
+        expr_ref key(m.mk_and(region), m);
+        expr* slack = nullptr;
+        if (!m_region2slack.find(key, slack)) {
+            slack = m.mk_fresh_const(symbol("slack"), arith_util(m).mk_int());
+            m_region_pinned.push_back(key);
+            m_region_pinned.push_back(slack);
+            m_region2slack.insert(key, slack);
+        }
+        return slack;
+    }
 
     /**
     * 1. Base implementation:
@@ -332,6 +388,8 @@ namespace smt {
 
         m_slacks.reset();
         m_slack_members.reset();
+        m_slack_elems.reset();
+        m_domain_slacks.reset();
         expr_ref_vector slack_exprs(m);
         obj_map<expr, expr *> slack_sums;
         arith_util a(m);
@@ -403,13 +461,22 @@ namespace smt {
             model_ref mdl;
             m_solver->get_model(mdl);
 
+            expr_ref_vector props(m), region(m);
+            for (auto f : m_set_size_decls) 
+                for (auto n : ctx.enodes_of(f)) 
+                    if (n2b.contains(n->get_arg(0))) {
+                        expr_ref is_outside(m.mk_eq(n->get_expr(), z), m);
+                        region.push_back(mdl->is_true(n2b[n->get_arg(0)]) ? m.mk_not(is_outside) : is_outside);
+                    }
+
             // A singleton contributes one element across all its feasible regions,
             // not one to each region where the propositional model puts it.
-            expr_ref slack(m.mk_fresh_const(symbol("slack"), a.mk_int()), m);
+            expr_ref slack(mk_slack(region), m);
             ctx.mk_th_axiom(th.get_id(), th.mk_literal(a.mk_ge(slack, z)));
 
-            expr_ref_vector props(m);
+            enode_vector elems;
             for (auto f : m_set_size_decls) {
+                bool is_empty = true;
                 for (auto n : ctx.enodes_of(f)) {
                     auto arg = n->get_arg(0);
                     if (!n2b.contains(arg))
@@ -422,8 +489,13 @@ namespace smt {
                         s = s == z ? slack : a.mk_add(s, slack);
                         slack_exprs.push_back(s);
                         slack_sums.insert(n->get_expr(), s);
+                        is_empty = false;
+                        if (u.is_singleton(arg->get_expr()))
+                            elems.push_back(arg->get_arg(0));
                     }
                 }
+                if (!is_empty)
+                    m_domain_slacks.insert_if_not_there(f, ptr_vector<expr>()).push_back(slack);
             }
             m_slacks.push_back(slack);
             ptr_vector<expr> members;
@@ -433,10 +505,71 @@ namespace smt {
                     members.push_back(e);                
             }
             m_slack_members.push_back(members);
+            m_slack_elems.push_back(elems);
             TRACE(finite_set, tout << *mdl << "\nPropositional model:\n" << props << "\n");
             m_solver->assert_expr(m.mk_not(m.mk_and(props)));           
         }
         return l_undef;
+    }
+
+    /**
+     * The regions are disjoint, so together they have at most as many elements as the sort.
+     * The bound is a sum over all regions, so it is only added when the current values violate it.
+     */
+    bool theory_finite_set_size::add_domain_bound() {
+        arith_util a(m);
+        arith_value av(m);
+        av.init(&ctx);
+        for (auto const& [f, slacks] : m_domain_slacks) {
+            sort* elem_sort = nullptr;
+            VERIFY(u.is_finite_set(f->get_domain(0), elem_sort));
+            auto const& domain_size = elem_sort->get_num_elements();
+            if (!domain_size.is_finite())
+                continue;
+            rational bound(domain_size.size(), rational::ui64()), sum(0), value;
+            for (auto slack : slacks)
+                if (av.get_value_equiv(slack, value))
+                    sum += value;
+            if (sum <= bound)
+                continue;
+            expr_ref total(a.mk_add(slacks.size(), slacks.data()), m);
+            ctx.mk_th_axiom(th.get_id(), th.mk_literal(a.mk_le(total, a.mk_int(bound))));
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * A region inside of both {x} and {y} is empty, or x = y.
+     */
+    bool theory_finite_set_size::add_element_eqs() {
+        arith_util a(m);
+        arith_value av(m);
+        av.init(&ctx);
+        rational value;
+        bool added = false;
+        SASSERT(m_slacks.size() == m_slack_elems.size());
+        for (unsigned i = 0; i < m_slacks.size(); ++i) {
+            auto const& elems = m_slack_elems[i];
+            if (elems.size() < 2 || !av.get_value_equiv(m_slacks.get(i), value) || !value.is_pos())
+                continue;
+            // the elements with the same sort as x are all equal if they are equal to x
+            for (unsigned j = 1; j < elems.size(); ++j) {
+                for (unsigned k = 0; k < j; ++k) {
+                    auto x = elems[k], y = elems[j];
+                    if (x->get_sort() != y->get_sort())
+                        continue;
+                    if (x->get_root() != y->get_root()) {
+                        literal eq = th.mk_eq(x->get_expr(), y->get_expr(), false);
+                        ctx.mark_as_relevant(eq);
+                        ctx.mk_th_axiom(th.get_id(), eq, th.mk_literal(a.mk_le(m_slacks.get(i), a.mk_int(0))));
+                        added = true;
+                    }
+                    break;
+                }
+            }
+        }
+        return added;
     }
 
     lbool theory_finite_set_size::final_check() {
@@ -447,6 +580,13 @@ namespace smt {
             initialize_solver();
         if (!m_solver_ran)
             return run_solver();
+        if (has_new_facts()) {
+            reset_solver();
+            initialize_solver();
+            return run_solver();
+        }
+        if (add_domain_bound() || add_element_eqs())
+            return l_false;
 
         //
         // at this point we assume that 
