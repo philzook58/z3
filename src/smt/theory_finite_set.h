@@ -100,8 +100,6 @@ namespace smt {
             ptr_vector<enode> m_setops;                // set operations equivalent to this
             ptr_vector<enode> m_parent_in;             // x in A expressions
             ptr_vector<enode> m_parent_setops;         // set of set expressions where this appears as sub-expression
-            expr_ref_vector   m_range_local;           // set of range local variables associated with range
-            var_data(ast_manager &m) : m_range_local(m) {}
         };
 
         struct theory_clauses {
@@ -141,6 +139,7 @@ namespace smt {
         theory_finite_set_size m_cardinality_solver;
         finite_set_factory *m_factory = nullptr;
         obj_map<enode, obj_map<enode, bool> *> m_set_members;
+        ptr_vector<enode> m_range_elements;  // integers that occur in membership constraints
         ptr_vector<func_decl> m_set_in_decls;
         ptr_vector<var_data> m_var_data;
         svector<std::pair<theory_var, theory_var>> m_diseqs, m_eqs;
@@ -181,8 +180,8 @@ namespace smt {
         void activate_clause(unsigned index);
         bool activate_unasserted_clause();
         void add_immediate_axioms(app *atom);
-        bool activate_range_local_axioms();
-        bool activate_range_local_axioms(expr *elem, enode *range);
+        bool add_range_bounds();
+        bool has_ranges();
         bool assume_eqs();
         bool is_new_axiom(expr *a, expr *b);
         app *mk_union(unsigned num_elems, expr *const *elems, sort* set_sort);
@@ -190,8 +189,8 @@ namespace smt {
 
         // model construction
         void collect_members();
+        void complete_range_members();
         void reset_set_members();
-        void add_range_interpretation(enode *s);
 
         // manage union-find of theory variables
         theory_var find(theory_var v) const { return m_find.find(v); }        

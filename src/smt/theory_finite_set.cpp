@@ -18,6 +18,7 @@ Abstract:
 #include "smt/smt_arith_value.h"
 #include "params/smt_params_helper.hpp"
 #include "ast/ast_pp.h"
+#include <map>
 
 namespace smt {
 
@@ -75,7 +76,7 @@ namespace smt {
         theory_var r = theory::mk_var(n);
         VERIFY(r == static_cast<theory_var>(m_find.mk_var()));
         SASSERT(r == static_cast<int>(m_var_data.size()));
-        m_var_data.push_back(alloc(var_data, m));
+        m_var_data.push_back(alloc(var_data));
         ctx.push_trail(push_back_vector<ptr_vector<var_data>>(m_var_data));
         ctx.push_trail(new_obj_trail(m_var_data.back()));
         expr *e = n->get_expr();
@@ -353,7 +354,7 @@ namespace smt {
         if (activate_unasserted_clause())
             return FC_CONTINUE;
 
-        if (activate_range_local_axioms())
+        if (add_range_bounds())
             return FC_CONTINUE;
 
         if (assume_eqs())
@@ -410,14 +411,19 @@ namespace smt {
     * The model will always satisfy the constraints if:
     * - there is no occurrence of set.map
     * - there is not both set.size and set.filter
+    * - there is not both set.range and set.size
+    * - there is not both set.range and set.filter on sets of integers
     */
     bool theory_finite_set::is_fully_solved() {
-        bool has_map = false, has_filter = false, has_size = false, has_range = false;
+        bool has_map = false, has_filter = false, has_size = false, has_range = false, has_int_filter = false;
         for (unsigned v = 0; v < get_num_vars(); ++v) {
             auto n = get_enode(v);
             auto e = n->get_expr();
-            if (u.is_filter(e))
+            sort *elem_sort = nullptr;
+            if (u.is_filter(e)) {
                 has_filter = true;
+                has_int_filter |= u.is_finite_set(e->get_sort(), elem_sort) && arith_util(m).is_int(elem_sort);
+            }
             if (u.is_map(e))
                 has_map = true;
             if (u.is_size(e))
@@ -430,6 +436,8 @@ namespace smt {
             return false; // todo use more expensive model check here
         if (has_filter && has_size)
             return false; // todo use more expensive model check here
+        if (has_range && has_int_filter)
+            return false; // the predicate is not checked on the integers between the known elements of a range
         if (has_range && has_size)
             return false; // todo use more expensive model check here or even ensure range expressions are handled natively by size.
         return true;
@@ -449,7 +457,6 @@ namespace smt {
      */
     void theory_finite_set::add_immediate_axioms(app* term) {
         expr *elem = nullptr, *set = nullptr;
-        expr *lo = nullptr, *hi = nullptr;
         unsigned sz = m_clauses.axioms.size();
         if (u.is_in(term, elem, set) && u.is_empty(set))
             add_membership_axioms(elem, set);
@@ -457,20 +464,8 @@ namespace smt {
             m_axioms.subset_axiom(term);
         else if (u.is_singleton(term))
             m_axioms.in_singleton_axiom(term);
-        else if (u.is_range(term, lo, hi)) {
+        else if (u.is_range(term))
             m_axioms.in_range_axiom(term);
-            auto range = ctx.get_enode(term);
-            auto v = range->get_th_var(get_id());
-            // declare lo-1, lo, hi, hi+1 as range local.
-            // we don't have to add additional range local variables for them.
-            auto &range_local = m_var_data[v]->m_range_local;
-            ctx.push_trail(push_back_vector(range_local));
-            arith_util a(m);
-            range_local.push_back(lo);
-            range_local.push_back(hi);
-            range_local.push_back(a.mk_add(lo, a.mk_int(-1)));
-            range_local.push_back(a.mk_add(hi, a.mk_int(1)));
-        }
         else if (u.is_size(term)) {
             m_axioms.size_lb_axiom(term);
             m_axioms.size_ub_axiom(term);
@@ -650,6 +645,7 @@ namespace smt {
     */
     bool theory_finite_set::assume_eqs() {
         collect_members();
+        complete_range_members();
         expr_ref_vector trail(m); // make sure reference counts to union expressions are valid in this scope
         obj_map<expr, enode*> set_reprs;
 
@@ -790,6 +786,7 @@ namespace smt {
         // and ensure that the model factory has values for them.
         // For now, we rely on the default model construction.
         reset_set_members();
+        m_range_elements.reset();
 
         for (auto f : m_set_in_decls) {
             for (auto n : ctx.enodes_of(f)) {
@@ -817,6 +814,8 @@ namespace smt {
                     }
                     m_set_members.find(set)->insert(x, b);
                 }
+                if (arith_util(m).is_int(x->get_expr()))
+                    m_range_elements.push_back(x);
             }
         }
         for (auto f : m_set_in_decls) {
@@ -829,33 +828,31 @@ namespace smt {
         }
     }
 
-    // to collect range interpretations for S:
-    // walk parents of S that are (set.in x S)
-    // evaluate truth value of (set.in x S), evaluate x
-    // add (eval(x), eval(set.in x S)) into a vector.
-    // sort the vector by eval(x)
-    // [(v1, b1), (v2, b2), ..., (vn, bn)]
-    // for the first i, with b_i true, add the range [vi, v_{i+1}-1].
-    // the last bn should be false by construction.
-
-    void theory_finite_set::add_range_interpretation(enode* s) {
-        vector<std::tuple<rational, enode *, bool>> elements;
+    // Extend membership to all of m_range_elements in the same way as mk_range_value,
+    // such that sets have the same members if and only if they have the same value.
+    void theory_finite_set::complete_range_members() {
+        if (!has_ranges())
+            return;
+        arith_util a(m);
         arith_value av(m);
         av.init(&ctx);
-        for (auto p : enode::parents(s)) {
-            if (!ctx.is_relevant(p))
-                continue;
-            if (u.is_in(p->get_expr())) {
-                rational val;
-                auto x = p->get_arg(0)->get_root();
-                VERIFY(av.get_value_equiv(x->get_expr(), val) && val.is_int());
-                elements.push_back({val, x, ctx.find_assignment(p->get_expr()) == l_true});
-            }
+        vector<std::pair<rational, enode *>> elems;
+        for (auto x : m_range_elements) {
+            rational r;
+            if (av.get_value_equiv(x->get_expr(), r))
+                elems.push_back({r, x});
         }
-        std::stable_sort(elements.begin(), elements.end(),
-                         [](auto const &a, auto const &b) { return std::get<0>(a) < std::get<0>(b); });
-
-
+        std::stable_sort(elems.begin(), elems.end(), [](auto const &a, auto const &b) { return a.first < b.first; });
+        for (auto &[s, members] : m_set_members) {
+            sort *elem_sort = nullptr;
+            VERIFY(u.is_finite_set(s->get_sort(), elem_sort));
+            if (!a.is_int(elem_sort))
+                continue;
+            bool is_member = false;
+            for (auto const &[r, x] : elems)
+                if (!members->find(x, is_member))
+                    members->insert(x, is_member);
+        }
     }
 
     struct finite_set_value_proc : model_value_proc {    
@@ -866,14 +863,9 @@ namespace smt {
 
         // use range interpretations if there is a range constraint and the base sort is integer
         bool use_range() {
-            auto &m = th.m;
             sort *base_s = nullptr;
             VERIFY(th.u.is_finite_set(n->get_expr()->get_sort(), base_s));
-            arith_util a(m);
-            if (!a.is_int(base_s))
-                return false;
-            func_decl_ref range_fn(th.u.mk_range_decl(), m);
-            return th.ctx.get_num_enodes_of(range_fn.get()) > 0;
+            return arith_util(th.m).is_int(base_s) && th.has_ranges();
         }
 
         finite_set_value_proc(theory_finite_set &th, enode *n, obj_map<enode, bool> *elements)
@@ -887,6 +879,11 @@ namespace smt {
                 return;
             if (!m_elements)
                 return;
+            if (use_range()) {
+                for (auto x : th.m_range_elements)
+                    result.push_back(model_value_dependency(x));
+                return;
+            }
             for (auto [n, b] : *m_elements)
                 if (b)
                     result.push_back(model_value_dependency(n));
@@ -901,41 +898,39 @@ namespace smt {
 
             SASSERT(m_elements);            
             if (use_range())
-                return mk_range_value(mg, values);
+                return mk_range_value(values);
             else 
                 return th.mk_union(values.size(), values.data(), s);
         }
 
-        app *mk_range_value(model_generator &mg, expr_ref_vector const &values) {
-            arith_value av(th.m);
-            av.init(&th.ctx);
-            vector<std::tuple<rational, enode *, bool>> elems;
-            for (auto [n, b] : *m_elements) {
-                rational r;
-                av.get_value(n->get_expr(), r);               
-                elems.push_back({r, n, b});
-            }
-            std::stable_sort(elems.begin(), elems.end(),
-                             [](auto const &a, auto const &b) { return std::get<0>(a) < std::get<0>(b); });
-            app *range = nullptr;
+        // Every set is given a value on all of m_range_elements, see add_range_bounds.
+        // No set contains an integer above all of these elements.
+        app *mk_range_value(expr_ref_vector const &values) {
             arith_util a(th.m);
-
-            for (unsigned j = 0; j < elems.size(); ++j) {
-                auto [r, n, b] = elems[j];
-                if (!b)
-                    continue;
-                rational lo = r;
-                rational hi = j + 1 < elems.size() ? std::get<0>(elems[j + 1]) - rational(1) : r;
-                while (j + 1 < elems.size() && std::get<0>(elems[j + 1]) == hi + rational(1) && std::get<2>(elems[j + 1])) {
-                    hi = std::get<0>(elems[j + 1]);
-                    ++j;
-                }
-                expr_ref lhs(a.mk_int(lo), th.get_manager());
-                expr_ref rhs(a.mk_int(hi), th.get_manager());
-                auto new_range = th.u.mk_range(lhs, rhs);
-                range = range ? th.u.mk_union(range, new_range) : new_range;
+            std::map<rational, lbool> elems;
+            for (unsigned i = 0; i < values.size(); ++i) {
+                rational r;
+                bool is_member = false;
+                VERIFY(a.is_numeral(values[i], r));
+                auto &val = elems.insert({r, l_undef}).first->second;
+                if (m_elements->find(th.m_range_elements[i], is_member) && val != l_true)
+                    val = to_lbool(is_member);
             }
-            return range ? range : th.u.mk_empty(n->get_sort());        
+            lbool prev = l_false;
+            for (auto &[r, val] : elems)
+                prev = val = val == l_undef ? prev : val;
+            app *result = nullptr;
+            for (auto it = elems.begin(); it != elems.end(); ++it) {
+                if (it->second == l_false)
+                    continue;
+                rational lo = it->first, last = lo;
+                while (std::next(it) != elems.end() && std::next(it)->second == l_true)
+                    last = (++it)->first;
+                rational hi = std::next(it) == elems.end() ? last : std::next(it)->first - rational(1);
+                app *range = th.u.mk_range(a.mk_int(lo), a.mk_int(hi));
+                result = result ? th.u.mk_union(result, range) : range;
+            }
+            return result ? result : th.u.mk_empty(n->get_sort());
         }
     };
 
@@ -982,64 +977,31 @@ namespace smt {
     }
 
     /*
-     * Add x-1, x+1 in range axioms for every x in setop(range, S)
-     * then x-1, x+1 will also propagate against setop(range, S).
+     * Models with ranges are built from the integers that occur in membership constraints.
+     * On other integers, and on those that are not constrained for S, a set S agrees with
+     * the closest integer below that is constrained for S.
+     * This is correct for union, intersection and difference, and for ranges because
+     * lo, hi, hi+1 occur. For (set.singleton x) it requires that x+1 occurs.
      */
-    bool theory_finite_set::activate_range_local_axioms() {
-        bool new_axiom = false;
-        func_decl_ref range_fn(u.mk_range_decl(), m);
-        for (auto range : ctx.enodes_of(range_fn.get())) {
-            SASSERT(u.is_range(range->get_expr()));
-            auto v = find(range->get_th_var(get_id()));
-            for (auto p : m_var_data[v]->m_parent_setops) {
-                auto w = find(p->get_th_var(get_id()));
-                for (auto in : m_var_data[w]->m_parent_in) {
-                    if (activate_range_local_axioms(in->get_arg(0)->get_expr(), range))
-                        new_axiom = true;
-                }
-            }
-        }
-        return new_axiom;
-    }
-
-
-    bool theory_finite_set::activate_range_local_axioms(expr* elem, enode* range) {
-        auto v = range->get_th_var(get_id());
-        auto &range_local = m_var_data[v]->m_range_local;
-        auto &parent_in = m_var_data[find(v)]->m_parent_in;
-
-        // simplify elem to canonical form (e.g., (1+1) -> 2)
-        expr_ref elem_simplified(elem, m);
-        m_rw(elem_simplified);
-
-        if (range_local.contains(elem_simplified))
+    bool theory_finite_set::add_range_bounds() {
+        if (!has_ranges())
             return false;
         arith_util a(m);
-        expr_ref lo(a.mk_add(elem_simplified, a.mk_int(-1)), m);
-        expr_ref hi(a.mk_add(elem_simplified, a.mk_int(1)), m);
-        
-        // simplify lo and hi to avoid nested expressions like ((1+1)+1)
-        m_rw(lo);
-        m_rw(hi);
-        bool new_axiom = false;
-        if (!range_local.contains(lo) && all_of(parent_in, [lo](enode* in) { return in->get_arg(0)->get_expr() != lo; })) {
-            // lo is not range local and lo is not already in an expression (lo in range)
-            // checking that lo is not in range_local is actually redundant because we will instantiate 
-            // membership expressions for every range local expression.
-            // but we keep this set and check for now in case we want to change the saturation strategy.
-            ctx.push_trail(push_back_vector(range_local));
-            range_local.push_back(lo);
-            m_axioms.in_range_axiom(lo, range->get_expr());
-            new_axiom = true;
+        unsigned num_axioms = m_clauses.axioms.size();
+        for (unsigned v = 0, sz = get_num_vars(); v < sz; ++v) {
+            expr *s = get_expr(v), *x = nullptr;
+            if (!u.is_singleton(s, x) || !a.is_int(x) || !ctx.is_relevant(s))
+                continue;
+            expr_ref y(a.mk_add(x, a.mk_int(1)), m);
+            m_rw(y);
+            add_membership_axioms(y, s);
         }
-        if (!range_local.contains(hi) &&
-            all_of(parent_in, [&hi](enode *in) { return in->get_arg(0)->get_expr() != hi; })) {
-            ctx.push_trail(push_back_vector(range_local));
-            range_local.push_back(hi);
-            m_axioms.in_range_axiom(hi, range->get_expr());
-            new_axiom = true;
-        }
-        return new_axiom;
+        return num_axioms < m_clauses.axioms.size();
+    }
+
+    bool theory_finite_set::has_ranges() {
+        func_decl_ref range_fn(u.mk_range_decl(), m);
+        return ctx.get_num_enodes_of(range_fn.get()) > 0;
     }
 
     bool theory_finite_set::assert_clause(theory_axiom const *ax) {
