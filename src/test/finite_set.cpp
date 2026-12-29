@@ -332,7 +332,8 @@ static void check_range_model(char const* formula,
                               std::function<bool(int a, int b, int x, unsigned s, unsigned t, unsigned u)> holds) {
     std::string decls =
         "(declare-const a Int)(declare-const b Int)(declare-const x Int)(declare-const s (FiniteSet Int))"
-        "(declare-const t (FiniteSet Int))(declare-const u (FiniteSet Int))(assert (and (<= 8 a 13) (<= 8 b 13) (<= 8 x 13)))";
+        "(declare-const t (FiniteSet Int))(declare-const u (FiniteSet Int))(declare-fun g ((FiniteSet Int)) Int)"
+        "(assert (and (<= 8 a 13) (<= 8 b 13) (<= 8 x 13)))";
     for (unsigned seed = 0; seed < 4; ++seed) {
         Z3_context ctx = Z3_mk_context(nullptr);
         ast_manager& m = mk_c(ctx)->m();
@@ -370,6 +371,44 @@ static void check_range_model(char const* formula,
 static void tst_finite_set_range_models() {
     check_range_model("(= (set.range b (+ a 1)) (set.union u (set.range 9 b)))",
         [](int a, int b, int, unsigned, unsigned, unsigned u) { return range_mask(b, a + 1) == (u | range_mask(9, b)); });
+    // a range that is equal to a union
+    check_range_model("(and (= (set.range 0 9) (set.union t u)) (not (set.in 4 t)))",
+        [](int, int, int, unsigned, unsigned t, unsigned u) { return range_mask(0, 9) == (t | u) && !(t & (1u << 4)); });
+    check_range_model("(and (set.in x t) (set.subset (set.union u (set.range 9 x)) s) (= t (set.range (- b 1) 12)))",
+        [](int, int b, int x, unsigned s, unsigned t, unsigned u) {
+            return (t >> x & 1) && !((u | range_mask(9, x)) & ~s) && t == range_mask(b - 1, 12); });
+    // the element after a singleton
+    check_range_model("(and (= (set.range 8 (+ x 1)) (set.union (set.intersect u s) s))"
+                      " (= (set.singleton 9) (set.difference (set.intersect u s) t)))",
+        [](int, int, int x, unsigned s, unsigned t, unsigned u) {
+            return range_mask(8, x + 1) == ((u & s) | s) && range_mask(9, 9) == (u & s & ~t); });
+    // witnesses for disequalities without arithmetic constraints
+    check_range_model("(and (not (set.subset t s)) (= (set.range x (+ x 1)) u) (not (= u (set.intersect s t))))",
+        [](int, int, int x, unsigned s, unsigned t, unsigned u) {
+            return (t & ~s) && range_mask(x, x + 1) == u && u != (s & t); });
+    // unrelated integers between the bounds of a range
+    check_range_model("(and (= (set.union s (set.union u s)) (set.range x 13)) (= (set.range b (+ a 1)) (set.singleton 9)))",
+        [](int a, int b, int x, unsigned s, unsigned, unsigned u) {
+            return (s | u) == range_mask(x, 13) && range_mask(b, a + 1) == range_mask(9, 9); });
+    // elements that are not constrained for every set
+    check_range_model("(and (= (set.intersect t s) t) (<= a 11) (not (= (set.singleton 10) t))"
+                      " (not (= t (set.union (set.singleton b) (set.range (+ a 1) 10)))))",
+        [](int a, int b, int, unsigned s, unsigned t, unsigned) {
+            return (t & s) == t && a <= 11 && t != range_mask(10, 10) && t != (range_mask(b, b) | range_mask(a + 1, 10)); });
+    // sets with different values for f have different members
+    check_range_model("(and (= s (set.range 0 4)) (set.in 0 t) (not (set.in (- 1) t)) (not (set.in 5 t))"
+                      " (not (= (g s) (g t))))",
+        [](int, int, int, unsigned s, unsigned t, unsigned) { return s == range_mask(0, 4) && (t & 1) && s != t; });
+}
+
+// The predicate is not checked for the integers between the bounds of the range.
+static void tst_finite_set_range_filter() {
+    Z3_context ctx = Z3_mk_context(nullptr);
+    char const* spec =
+        "(declare-const t (FiniteSet Int))(assert (= t (set.range 0 8)))"
+        "(assert (= t (set.filter (lambda ((i Int)) (= (mod i 2) 0)) t)))(check-sat)";
+    ENSURE(std::string(Z3_eval_smtlib2_string(ctx, spec)) != "sat\n");
+    Z3_del_context(ctx);
 }
 
 static void tst_finite_set_merged_members() {
@@ -1104,6 +1143,7 @@ void tst_finite_set() {
     tst_finite_set_merged_members();
     tst_finite_set_range_bounds();
     tst_finite_set_range_models();
+    tst_finite_set_range_filter();
     tst_finite_set_size_domain_bound();
     tst_finite_set_size_members();
     tst_finite_set_size_three_members();
