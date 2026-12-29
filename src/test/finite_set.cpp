@@ -17,12 +17,15 @@ Revision History:
 
 --*/
 #include "api/z3.h"
+#include "api/api_context.h"
 #include "ast/ast.h"
 #include "ast/finite_set_decl_plugin.h"
 #include "ast/reg_decl_plugins.h"
 #include "ast/arith_decl_plugin.h"
 #include "ast/array_decl_plugin.h"
 #include "ast/simplifiers/rewriter_simplifier.h"
+#include <algorithm>
+#include <functional>
 #include <string>
 
 static void tst_finite_set_basic() {
@@ -281,6 +284,94 @@ static void tst_finite_set_sort_size() {
 }
 
 // The merge of two sets and the memberships created after it must use the same class data.
+// a is in the range, but the bounds of the range were ignored because they were not relevant.
+static void tst_finite_set_range_bounds() {
+    char const* spec =
+        "(declare-const a Int)(declare-const u (FiniteSet Int))"
+        "(define-const s (FiniteSet Int) (set.intersect (set.singleton a) u))"
+        "(assert (<= a 13))"
+        "(assert (not (= (set.intersect s (set.range a 13)) s)))"
+        "(check-sat)";
+    for (unsigned seed = 0; seed < 3; ++seed) {
+        Z3_context ctx = Z3_mk_context(nullptr);
+        std::string opt = "(set-option :smt.random_seed " + std::to_string(seed) + ")";
+        ENSURE(std::string(Z3_eval_smtlib2_string(ctx, (opt + spec).c_str())) == "unsat\n");
+        Z3_del_context(ctx);
+    }
+}
+
+// Sets of integers 0..31 as bit masks, to evaluate formulas over ranges.
+static unsigned range_mask(int lo, int hi) {
+    unsigned r = 0;
+    for (int i = std::max(lo, 0); i <= std::min(hi, 31); ++i)
+        r |= 1u << i;
+    return r;
+}
+
+static unsigned set_mask(ast_manager& m, expr* e) {
+    finite_set_util u(m);
+    arith_util a(m);
+    expr *x = nullptr, *y = nullptr;
+    rational lo, hi;
+    if (u.is_union(e, x, y))
+        return set_mask(m, x) | set_mask(m, y);
+    if (u.is_range(e, x, y)) {
+        ENSURE(a.is_numeral(x, lo) && a.is_numeral(y, hi));
+        return range_mask(lo.get_int32(), hi.get_int32());
+    }
+    if (u.is_singleton(e, x)) {
+        ENSURE(a.is_numeral(x, lo));
+        return range_mask(lo.get_int32(), lo.get_int32());
+    }
+    ENSURE(u.is_empty(e));
+    return 0;
+}
+
+// Solve the formula with several seeds and evaluate it in each model.
+static void check_range_model(char const* formula,
+                              std::function<bool(int a, int b, int x, unsigned s, unsigned t, unsigned u)> holds) {
+    std::string decls =
+        "(declare-const a Int)(declare-const b Int)(declare-const x Int)(declare-const s (FiniteSet Int))"
+        "(declare-const t (FiniteSet Int))(declare-const u (FiniteSet Int))(assert (and (<= 8 a 13) (<= 8 b 13) (<= 8 x 13)))";
+    for (unsigned seed = 0; seed < 4; ++seed) {
+        Z3_context ctx = Z3_mk_context(nullptr);
+        ast_manager& m = mk_c(ctx)->m();
+        Z3_solver solver = Z3_mk_simple_solver(ctx);
+        Z3_solver_inc_ref(ctx, solver);
+        Z3_params params = Z3_mk_params(ctx);
+        Z3_params_inc_ref(ctx, params);
+        Z3_params_set_uint(ctx, params, Z3_mk_string_symbol(ctx, "random_seed"), seed);
+        Z3_solver_set_params(ctx, solver, params);
+        Z3_solver_from_string(ctx, solver, (decls + "(assert " + formula + ")").c_str());
+        ENSURE(Z3_solver_check(ctx, solver) == Z3_L_TRUE);
+        Z3_model model = Z3_solver_get_model(ctx, solver);
+        Z3_model_inc_ref(ctx, model);
+        auto value = [&](char const* name, Z3_sort sort) {
+            Z3_ast v = nullptr;
+            ENSURE(Z3_model_eval(ctx, model, Z3_mk_const(ctx, Z3_mk_string_symbol(ctx, name), sort), true, &v));
+            return expr_ref(to_expr(v), m);
+        };
+        Z3_sort int_sort = Z3_mk_int_sort(ctx);
+        Z3_sort set_sort = Z3_mk_finite_set_sort(ctx, int_sort);
+        auto int_value = [&](char const* name) {
+            rational r;
+            ENSURE(arith_util(m).is_numeral(value(name, int_sort), r));
+            return r.get_int32();
+        };
+        auto set_value = [&](char const* name) { return set_mask(m, value(name, set_sort)); };
+        ENSURE(holds(int_value("a"), int_value("b"), int_value("x"), set_value("s"), set_value("t"), set_value("u")));
+        Z3_model_dec_ref(ctx, model);
+        Z3_params_dec_ref(ctx, params);
+        Z3_solver_dec_ref(ctx, solver);
+        Z3_del_context(ctx);
+    }
+}
+
+static void tst_finite_set_range_models() {
+    check_range_model("(= (set.range b (+ a 1)) (set.union u (set.range 9 b)))",
+        [](int a, int b, int, unsigned, unsigned, unsigned u) { return range_mask(b, a + 1) == (u | range_mask(9, b)); });
+}
+
 static void tst_finite_set_merged_members() {
     char const* cases[] = {
         "(assert (= (set.difference s (set.union u s)) (set.singleton z)))",
@@ -1011,6 +1102,8 @@ void tst_finite_set() {
     tst_finite_set_is_fully_interp();
     tst_finite_set_sort_size();
     tst_finite_set_merged_members();
+    tst_finite_set_range_bounds();
+    tst_finite_set_range_models();
     tst_finite_set_size_domain_bound();
     tst_finite_set_size_members();
     tst_finite_set_size_three_members();
