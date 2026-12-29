@@ -53,6 +53,10 @@ namespace smt {
         expr_ref m_assumption;
         expr_ref_vector m_slacks;
         vector<ptr_vector<expr>> m_slack_members;
+        vector<enode_vector> m_slack_elems;                   // elements x of the sets {x} that contain the region
+        obj_map<func_decl, ptr_vector<expr>> m_domain_slacks; // regions with an element, for each sort of sets
+        obj_map<expr, expr *> m_region2slack;                 // kept when the solver is reset
+        expr_ref_vector m_region_pinned;
         obj_map<expr, app *> m_unique_values;
         app_ref_vector m_pinned;
 
@@ -63,7 +67,12 @@ namespace smt {
         void add_diseq_axioms(enode_vector const &ns);
         enode *mk_singleton(enode* n);
         enode *mk_diff(enode *a, enode *b);
+        void reset_solver();
         void trail_solver_reset();
+        bool has_new_facts();
+        bool add_domain_bound();
+        bool add_element_eqs();
+        expr* mk_slack(expr_ref_vector const& region);
         void initialize_solver();
 
         lbool run_solver();
